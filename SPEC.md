@@ -440,11 +440,13 @@ signed out
 zero remaining
 ```
 
-"Signed out" is a configured account whose login is conclusively gone: no
-credential at all, an expired refresh token, or a refresh rejected with
-`invalid_grant`. It renders as one dimmed line in place, with a sign-in hint,
-and is never backed by a stale cached value. Network and server failures stay
-unavailable or stale.
+"Signed out" is a configured Claude or Codex account whose login is conclusively
+gone: a confirmed missing credential, an expired Claude access token with no
+usable refresh token (or a refresh rejected with `invalid_grant`), or Codex
+reporting an explicit null account. It renders as one dimmed line in place, with
+a sign-in hint when space permits, clears any cached entry, and is never backed
+by a stale cached value. Lookup, network, and server failures stay unavailable
+or stale.
 
 These are different states.
 

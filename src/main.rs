@@ -68,6 +68,29 @@ enum LimitStatus {
     Unknown,
     Unavailable,
     Stale,
+    /// The account is configured but its login is conclusively gone (for
+    /// example a subscription that was not renewed). Not a fault: rendered as
+    /// one dimmed line, and never backed by a stale cached value.
+    SignedOut,
+}
+
+/// A conclusive "no usable login" collection result. `hint` says how to sign
+/// back in; it never carries raw provider output.
+#[derive(Debug)]
+struct SignedOut {
+    hint: String,
+}
+
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "signed out · {}", self.hint)
+    }
+}
+
+impl std::error::Error for SignedOut {}
+
+fn signed_out(hint: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(SignedOut { hint: hint.into() })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,6 +230,15 @@ fn home_dir() -> PathBuf {
     env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The inverse of `expand_home`, for short paths in sign-in hints.
+fn display_home(path: &Path) -> String {
+    match path.strip_prefix(home_dir()) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
 }
 
 fn expand_home(path: impl AsRef<Path>) -> PathBuf {
@@ -817,9 +849,16 @@ fn collect_anthropic(spec: &AccountSpec) -> Result<Vec<CapacityLimit>> {
         return collect_anthropic_secret_ref_with(reference, resolve_secret_ref, get_json);
     }
     let dir = claude_config_dir(spec);
-    let (oauth, store) = claude_credentials(&dir, spec.allow_keychain)
-        .ok_or_else(|| anyhow!("no Claude OAuth credential in {}", dir.display()))?;
-    claude_usage_with_refresh(&oauth, &store, get_json, refresh_claude_oauth)
+    let hint = format!("CLAUDE_CONFIG_DIR={} claude /login", display_home(&dir));
+    let (oauth, store) =
+        claude_credentials(&dir, spec.allow_keychain).ok_or_else(|| signed_out(&hint))?;
+    claude_usage_with_refresh(&oauth, &store, get_json, refresh_claude_oauth).map_err(|error| {
+        if error.is::<SignedOut>() {
+            signed_out(&hint)
+        } else {
+            error
+        }
+    })
 }
 
 /// A named Keychain credential may hold either a copy of a Claude Code OAuth
@@ -1111,8 +1150,19 @@ fn claude_usage_with_refresh(
         && parse_time(oauth.get("refreshTokenExpiresAt"))
             .map(|expires| expires > now)
             .unwrap_or(true);
-    let oauth = if access_expired && refreshable {
-        let refreshed = refresh(oauth)?;
+    if access_expired && !refreshable {
+        return Err(signed_out("run Claude Code to sign in again"));
+    }
+    let oauth = if access_expired {
+        // `invalid_grant` is the OAuth answer for a refresh token that is
+        // expired or revoked: conclusive, unlike a network or server error.
+        let refreshed = refresh(oauth).map_err(|error| {
+            if format!("{error:#}").contains("invalid_grant") {
+                signed_out("run Claude Code to sign in again")
+            } else {
+                error
+            }
+        })?;
         if let Err(error) = store.save(&refreshed) {
             // A persist failure must not void a successful refresh used for
             // this collection; log via stderr so it is visible without failing.
@@ -1367,7 +1417,10 @@ fn collect_openai(spec: &AccountSpec) -> Result<Vec<CapacityLimit>> {
         .ok_or_else(|| anyhow!("codexHome is required for a ChatGPT account"))?;
     let (account, response) = collect_codex_app_server(&home)?;
     if account.get("account").is_none_or(Value::is_null) {
-        return Err(anyhow!("Codex is not authenticated in {}", home.display()));
+        return Err(signed_out(format!(
+            "CODEX_HOME={} codex login",
+            display_home(&expand_home(&home))
+        )));
     }
     let limits = response
         .get("rateLimits")
@@ -3950,6 +4003,12 @@ fn account_for_collection_error(
     cached: Option<CapacityAccount>,
     error: anyhow::Error,
 ) -> CapacityAccount {
+    if let Some(signed_out) = error.downcast_ref::<SignedOut>() {
+        let mut account = unavailable_account(spec, signed_out.hint.clone());
+        account.limits[0].status = LimitStatus::SignedOut;
+        account.collector_fingerprint = collector_fingerprint(spec);
+        return account;
+    }
     let usable_cache = if is_amp_signed_out_error(spec, &error) {
         None
     } else {
@@ -4124,6 +4183,7 @@ fn limit_summary(limit: &CapacityLimit) -> String {
     }
     match limit.status {
         LimitStatus::Unavailable => "unavailable ⚠".into(),
+        LimitStatus::SignedOut => "signed out".into(),
         LimitStatus::Unknown => "unknown".into(),
         _ if limit.unit == "usd" && limit.remaining.is_some() => {
             format!("${:.2}", limit.remaining.unwrap())
@@ -4178,7 +4238,7 @@ fn render_limit(limit: &CapacityLimit, config: &Config, compact: bool, width: us
     }
     if matches!(
         limit.status,
-        LimitStatus::Unknown | LimitStatus::Unavailable
+        LimitStatus::Unknown | LimitStatus::Unavailable | LimitStatus::SignedOut
     ) {
         let summary = limit_summary(limit);
         let name_width = width.saturating_sub(summary.chars().count() + 1).max(1);
@@ -4467,16 +4527,26 @@ fn render_agents(config: &Config, accounts: &[CapacityAccount], width: usize) ->
             width,
         ));
         if let Some(limit) = account.limits.first() {
-            lines.push(truncate_text(
-                &format!("  {} remaining", limit_summary(limit)),
-                width,
-            ));
+            let summary = if limit.status == LimitStatus::SignedOut {
+                limit_summary(limit)
+            } else {
+                format!("{} remaining", limit_summary(limit))
+            };
+            lines.push(truncate_text(&format!("  {summary}"), width));
         }
     }
     if !lines.is_empty() {
         lines.push(String::new());
     }
     lines
+}
+
+/// The sign-in hint of a signed-out account, which renders as one dimmed line.
+fn signed_out_hint(account: &CapacityAccount) -> Option<&str> {
+    match account.limits.as_slice() {
+        [limit] if limit.status == LimitStatus::SignedOut => Some(&limit.detail),
+        _ => None,
+    }
 }
 
 fn render(config: &Config, accounts: &[CapacityAccount], compact: bool, width: usize) -> String {
@@ -4535,6 +4605,16 @@ fn render(config: &Config, accounts: &[CapacityAccount], compact: bool, width: u
             "─".repeat(width.saturating_sub(1).max(8))
         ));
         for account in group {
+            if let Some(hint) = signed_out_hint(account) {
+                let line = if compact {
+                    format!("{} · signed out", account.label)
+                } else {
+                    format!("{} · signed out · {hint}", account.label)
+                };
+                lines.push(format!("\x1b[2m{}\x1b[0m", truncate_text(&line, width)));
+                lines.push(String::new());
+                continue;
+            }
             let stale_age = if account
                 .limits
                 .iter()
@@ -5685,9 +5765,8 @@ mod tests {
 
     #[test]
     fn claude_usage_keeps_expired_error_without_refresh_token() {
-        // No refresh token available: herdr cannot refresh, so it falls
-        // through to the familiar "access token expired" error without ever
-        // calling refresh or usage.
+        // No refresh token available: herdr cannot refresh, so the login is
+        // conclusively gone (signed out) without ever calling refresh or usage.
         let expired = json!({
             "accessToken": "token",
             "expiresAt": (Utc::now() - Duration::hours(1)).to_rfc3339(),
@@ -5699,9 +5778,31 @@ mod tests {
             |_url, _headers| unreachable!("usage must not be called"),
             |_| unreachable!("refresh must not be called"),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("expired"));
+        .unwrap_err();
+        assert!(error.is::<SignedOut>());
+    }
+
+    #[test]
+    fn claude_refresh_rejected_with_invalid_grant_is_signed_out() {
+        let expired = json!({
+            "accessToken": "token",
+            "refreshToken": "revoked",
+            "expiresAt": (Utc::now() - Duration::hours(1)).to_rfc3339(),
+        });
+        let refresh = |error: &'static str| {
+            claude_usage_with_refresh(
+                &expired,
+                &ClaudeCredentialStore::None,
+                |_url, _headers| unreachable!("usage must not be called"),
+                move |_| Err(anyhow!(error)),
+            )
+            .unwrap_err()
+        };
+        let revoked = refresh(r#"HTTP 400: {"error":"invalid_grant"}"#);
+        assert!(revoked.is::<SignedOut>());
+        // A server or network failure is not proof the login is gone.
+        let outage = refresh("HTTP 503: upstream unavailable");
+        assert!(!outage.is::<SignedOut>());
     }
 
     #[test]
@@ -6204,6 +6305,67 @@ mod tests {
         assert_eq!(account.limits.len(), 1);
         assert_eq!(account.limits[0].status, LimitStatus::Stale);
         assert_eq!(account.limits[0].remaining, Some(25.64));
+    }
+
+    #[test]
+    fn missing_claude_credential_is_signed_out_with_a_login_hint() {
+        let dir = std::env::temp_dir().join(format!("herdr-signed-out-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed",
+            "label": "Claude (lapsed)",
+            "authType": "oauth",
+            "source": "claude-code",
+            "configDir": dir,
+        }))
+        .unwrap();
+        let error = collect_anthropic(&spec).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        let signed_out = error.downcast_ref::<SignedOut>().expect("signed out");
+        assert!(signed_out.hint.starts_with("CLAUDE_CONFIG_DIR="));
+        assert!(signed_out.hint.ends_with("claude /login"));
+    }
+
+    #[test]
+    fn signed_out_account_drops_cache_and_renders_one_dim_line_in_its_group() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let cached = test_account("lapsed", "Claude (lapsed)", 64.0);
+        let lapsed = account_for_collection_error(
+            &spec,
+            Some(cached),
+            signed_out("CLAUDE_CONFIG_DIR=~/.claude-accounts/lapsed claude /login"),
+        );
+        assert_eq!(lapsed.limits.len(), 1);
+        assert_eq!(lapsed.limits[0].status, LimitStatus::SignedOut);
+        assert!(lapsed.limits[0].remaining_percent.is_none());
+
+        let accounts = [
+            test_account("first", "Claude (first)", 28.0),
+            lapsed,
+            test_account("last", "Claude (last)", 90.0),
+        ];
+        let raw = render(&Config::default(), &accounts, false, 100);
+        let line = "Claude (lapsed) · signed out · CLAUDE_CONFIG_DIR=~/.claude-accounts/lapsed claude /login";
+        assert!(raw.contains(&format!("\x1b[2m{line}")));
+        let output = strip_ansi(&raw);
+        let lines: Vec<_> = output.lines().map(str::trim_end).collect();
+        let at = lines.iter().position(|text| *text == line).unwrap();
+        // Stays in place within its provider group, with nothing beneath it
+        // but the card separator, and no warning marker.
+        assert!(lines[..at]
+            .iter()
+            .any(|text| text.starts_with("Claude (first)")));
+        assert!(lines[at..]
+            .iter()
+            .any(|text| text.starts_with("Claude (last)")));
+        assert_eq!(lines[at + 1], "");
+        assert!(!output.contains('⚠'));
     }
 
     #[test]

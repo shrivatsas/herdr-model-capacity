@@ -21,7 +21,12 @@ Work subscription
 
 Configured accounts remain visible when collection fails. A previous successful
 value is marked stale with its age (for up to 24 hours); an account with no
-usable cached value is shown as unavailable.
+usable cached value is shown as unavailable. A Claude or Codex account whose
+login is gone (no credential, or a refresh token that has expired or been
+revoked, as when a subscription is not renewed) is shown as one dimmed
+"signed out" line in its usual place, with the command to sign back in; it is
+not a fault, so it carries no warning marker and never falls back to a cached
+value.
 Unknown and unsupported capacity is never rendered as zero.
 
 ## Architecture

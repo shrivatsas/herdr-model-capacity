@@ -436,8 +436,15 @@ Also distinguish:
 unknown
 unavailable
 stale
+signed out
 zero remaining
 ```
+
+"Signed out" is a configured account whose login is conclusively gone: no
+credential at all, an expired refresh token, or a refresh rejected with
+`invalid_grant`. It renders as one dimmed line in place, with a sign-in hint,
+and is never backed by a stale cached value. Network and server failures stay
+unavailable or stale.
 
 These are different states.
 

@@ -3415,6 +3415,16 @@ fn parse_amp_percent(value: &str) -> Option<f64> {
     parse_amp_decimal(value).filter(|value| *value <= 100.0)
 }
 
+/// A balance written `$1.96`, or `-$0.01` once it is overdrawn.
+fn amp_balance_limit(name: &str, balance: &str) -> Option<CapacityLimit> {
+    if let Some(overdrawn) = balance.strip_prefix("-$") {
+        let mut limit = amp_money_limit(name, overdrawn, None)?;
+        limit.remaining = limit.remaining.map(|value| -value);
+        return Some(limit);
+    }
+    amp_money_limit(name, balance.strip_prefix('$')?, None)
+}
+
 fn amp_money_limit(name: &str, remaining: &str, total: Option<&str>) -> Option<CapacityLimit> {
     let total = match total {
         Some(value) => Some(parse_amp_decimal(value)?),
@@ -3449,7 +3459,28 @@ fn amp_metadata_line(line: &str) -> bool {
         .any(|prefix| line.starts_with(prefix))
         || line.starts_with("https://")
         || line.starts_with("http://")
+        || amp_provider_subscription_line(line)
+        || line
+            .strip_prefix("**All-time orbs started:** ")
+            .is_some_and(|count| !count.is_empty() && count.bytes().all(|c| c.is_ascii_digit()))
 }
+
+/// `**Claude Subscription "Name":** …`: a subscription of the user's own that
+/// Amp routes models through. Amp does not bill it, and it has its own card,
+/// so it is informational here. Distinct from Amp's own plan line,
+/// `**Amp Megawatt Subscription:** …`, which carries no quoted name.
+fn amp_provider_subscription_line(line: &str) -> bool {
+    line.strip_prefix("**")
+        .and_then(|rest| rest.split_once(":** "))
+        .and_then(|(label, _)| label.split_once(" Subscription \""))
+        .is_some_and(|(provider, name)| {
+            valid_amp_name(provider) && name.len() > 1 && name.ends_with('"')
+        })
+}
+
+/// The heading of Amp's pricing explanation. Only the `- ` bullets that follow
+/// it are skipped, so a bullet anywhere else is still unrecognized output.
+const AMP_CHARGING_HEADING: &str = "## How Usage Is Charged";
 
 /// Conclusive signed-out/authentication markers only. "run amp login" alone is
 /// deliberately excluded: Amp CLI also surfaces it as account-switching advice
@@ -3544,6 +3575,7 @@ fn parse_amp_usage_at(output: &str, now: DateTime<Utc>) -> Result<AmpUsage> {
     let mut contract_lines = 0;
     let mut parsed_lines = 0;
     let mut signed_out = false;
+    let mut in_charging_section = false;
     for line in output.lines().map(str::trim) {
         // Checked before metadata classification: a conclusive signed-out or
         // authentication-failure marker must win even on a line that also
@@ -3553,6 +3585,14 @@ fn parse_amp_usage_at(output: &str, now: DateTime<Utc>) -> Result<AmpUsage> {
             signed_out = true;
             continue;
         }
+        if line == AMP_CHARGING_HEADING {
+            in_charging_section = true;
+            continue;
+        }
+        if in_charging_section && (line.is_empty() || line.starts_with("- ")) {
+            continue;
+        }
+        in_charging_section = false;
         if amp_metadata_line(line) {
             continue;
         }
@@ -3641,28 +3681,31 @@ fn parse_amp_usage_at(output: &str, now: DateTime<Utc>) -> Result<AmpUsage> {
             continue;
         }
         if let Some((remaining, suffix)) = line
-            .strip_prefix("Individual credits: $")
-            .or_else(|| line.strip_prefix("**Individual credits:** $"))
+            .strip_prefix("Individual credits: ")
+            .or_else(|| line.strip_prefix("**Individual credits:** "))
             .and_then(|value| value.split_once(" remaining"))
         {
             if valid_amp_advice_suffix(suffix) {
-                if let Some(limit) = amp_money_limit("Individual credits", remaining, None) {
+                if let Some(limit) = amp_balance_limit("Individual credits", remaining) {
                     limits.push(limit);
                     parsed_lines += 1;
                 }
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("Workspace ") {
-            let Some((name, value)) = rest.split_once(": $") else {
-                continue;
-            };
+        let workspace = line
+            .strip_prefix("Workspace ")
+            .and_then(|rest| rest.split_once(": "))
+            .or_else(|| {
+                line.strip_prefix("**Workspace ")
+                    .and_then(|rest| rest.split_once(":** "))
+            });
+        if let Some((name, value)) = workspace {
             let Some((remaining, suffix)) = value.split_once(" remaining") else {
                 continue;
             };
             if valid_amp_name(name) && valid_amp_advice_suffix(suffix) {
-                if let Some(limit) = amp_money_limit(&format!("Workspace {name}"), remaining, None)
-                {
+                if let Some(limit) = amp_balance_limit(&format!("Workspace {name}"), remaining) {
                     limits.push(limit);
                     parsed_lines += 1;
                 }
@@ -4173,6 +4216,15 @@ fn format_reset(reset: Option<DateTime<Utc>>) -> String {
     }
 }
 
+/// `$1.96`, or `-$0.01` for an overdrawn balance.
+fn usd(value: f64) -> String {
+    if value < 0.0 {
+        format!("-${:.2}", -value)
+    } else {
+        format!("${value:.2}")
+    }
+}
+
 fn limit_summary(limit: &CapacityLimit) -> String {
     if limit.kind == "unlimited" {
         return if limit.status == LimitStatus::Stale {
@@ -4185,9 +4237,7 @@ fn limit_summary(limit: &CapacityLimit) -> String {
         LimitStatus::Unavailable => "unavailable ⚠".into(),
         LimitStatus::SignedOut => "signed out".into(),
         LimitStatus::Unknown => "unknown".into(),
-        _ if limit.unit == "usd" && limit.remaining.is_some() => {
-            format!("${:.2}", limit.remaining.unwrap())
-        }
+        _ if limit.unit == "usd" && limit.remaining.is_some() => usd(limit.remaining.unwrap()),
         _ if limit.remaining_percent.is_some() => {
             format!("{}%", limit.remaining_percent.unwrap().round())
         }
@@ -4300,7 +4350,8 @@ fn render_money_limit(
     } else {
         ""
     };
-    let summary = format!("${remaining:.2}{total}{suffix}{stale}");
+    let amount = usd(remaining);
+    let summary = format!("{amount}{total}{suffix}{stale}");
     if UnicodeWidthStr::width(summary.as_str()) + 2 > width {
         return truncate_text(&summary, width);
     }
@@ -4328,7 +4379,7 @@ fn render_money_limit(
         "\x1b[32m"
     };
     format!(
-        "{} {color}${remaining:.2}\x1b[0m{total}{suffix}{stale}",
+        "{} {color}{amount}\x1b[0m{total}{suffix}{stale}",
         pad_text(&limit.name, name_width)
     )
 }
@@ -5131,6 +5182,64 @@ mod tests {
         assert_eq!(usage.limits.len(), 5);
         assert!(usage.limits.iter().all(|limit| !limit.name.contains('@')));
         assert!(usage.warning.is_none());
+    }
+
+    #[test]
+    fn parses_amp_bold_workspace_and_skips_provider_subscriptions_and_pricing() {
+        let usage = parse_amp_usage_at(
+            include_str!("../tests/fixtures/amp/current_provider_subscriptions.txt"),
+            Utc::now(),
+        )
+        .unwrap();
+        assert!(usage.warning.is_none());
+        assert_eq!(
+            usage
+                .limits
+                .iter()
+                .map(|limit| (limit.name.as_str(), limit.remaining))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Individual credits", Some(1.96)),
+                ("Workspace example-team", Some(-0.01)),
+            ]
+        );
+    }
+
+    #[test]
+    fn amp_pricing_bullets_are_only_skipped_under_their_heading() {
+        let stray_bullet = "**Individual credits:** $1.96 remaining\n- a new bullet";
+        let usage = parse_amp_usage_at(stray_bullet, Utc::now()).unwrap();
+        assert_eq!(usage.warning.as_deref(), Some(AMP_PARTIAL_WARNING));
+
+        let section_then_new_line = "**Individual credits:** $1.96 remaining\n\n\
+            ## How Usage Is Charged\n\n- Self-hosted orbs: free.\n\nSomething new";
+        let usage = parse_amp_usage_at(section_then_new_line, Utc::now()).unwrap();
+        assert_eq!(usage.warning.as_deref(), Some(AMP_PARTIAL_WARNING));
+    }
+
+    #[test]
+    fn amp_plan_line_is_not_mistaken_for_a_provider_subscription() {
+        assert!(amp_provider_subscription_line(
+            r#"**Claude Subscription "Work":** usage temporarily unavailable"#
+        ));
+        assert!(!amp_provider_subscription_line(
+            "**Amp Megawatt Subscription:** 0% other usage and 100% orb usage remaining - resets upon renewal in 18 days"
+        ));
+    }
+
+    #[test]
+    fn overdrawn_balance_renders_with_the_sign_before_the_dollar() {
+        let limit = amp_balance_limit("Workspace team", "-$0.01").unwrap();
+        assert_eq!(limit.remaining, Some(-0.01));
+        assert_eq!(limit_summary(&limit), "-$0.01");
+        let line = strip_ansi(&render_money_limit(
+            &limit,
+            &Config::default(),
+            false,
+            true,
+            40,
+        ));
+        assert!(line.trim_end().ends_with("-$0.01 remaining"));
     }
 
     #[test]

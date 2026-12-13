@@ -3468,14 +3468,31 @@ fn amp_metadata_line(line: &str) -> bool {
 /// `**Claude Subscription "Name":** …`: a subscription of the user's own that
 /// Amp routes models through. Amp does not bill it, and it has its own card,
 /// so it is informational here. Distinct from Amp's own plan line,
-/// `**Amp Megawatt Subscription:** …`, which carries no quoted name.
+/// `**Amp Megawatt Subscription:** …`, which carries no quoted name, and from
+/// explicit `**Workspace …:**` lines, which always take precedence.
 fn amp_provider_subscription_line(line: &str) -> bool {
     line.strip_prefix("**")
+        .filter(|rest| !rest.starts_with("Workspace "))
         .and_then(|rest| rest.split_once(":** "))
         .and_then(|(label, _)| label.split_once(" Subscription \""))
         .is_some_and(|(provider, name)| {
-            valid_amp_name(provider) && name.len() > 1 && name.ends_with('"')
+            valid_amp_name(provider) && name.strip_suffix('"').is_some_and(valid_amp_name)
         })
+}
+
+/// Splits an explicit `Workspace <name>: <amount> …` or
+/// `**Workspace <name>:** <amount> …` line into `(name, value)`.
+/// For the plain form, split at the `: ` separator introducing the currency
+/// amount (`$` or `-$`) so colons inside the workspace name are preserved.
+fn split_amp_workspace_line(line: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = line.strip_prefix("**Workspace ") {
+        return rest.split_once(":** ");
+    }
+    let rest = line.strip_prefix("Workspace ")?;
+    rest.match_indices(": ").find_map(|(index, _)| {
+        let value = &rest[index + 2..];
+        (value.starts_with('$') || value.starts_with("-$")).then_some((&rest[..index], value))
+    })
 }
 
 /// The heading of Amp's pricing explanation. Only the `- ` bullets that follow
@@ -3486,7 +3503,13 @@ const AMP_CHARGING_HEADING: &str = "## How Usage Is Charged";
 /// deliberately excluded: Amp CLI also surfaces it as account-switching advice
 /// while already signed in (see `signed_in_amp_usage_can_include_login_advice`),
 /// so it cannot be treated as unconditional proof of a signed-out session.
+/// Routed external provider rows (`**<Provider> Subscription "<name>":** …`)
+/// are excluded so an external provider's auth status is not mistaken for an
+/// Amp CLI login failure.
 fn amp_signed_out_line(line: &str) -> bool {
+    if amp_provider_subscription_line(line) {
+        return false;
+    }
     let lower = line.to_ascii_lowercase();
     [
         "not signed in",
@@ -3637,6 +3660,18 @@ fn parse_amp_usage_at(output: &str, now: DateTime<Utc>) -> Result<AmpUsage> {
             parsed_lines += 1;
             continue;
         }
+        if let Some((name, value)) = split_amp_workspace_line(line) {
+            if let Some((remaining, suffix)) = value.split_once(" remaining") {
+                if valid_amp_name(name) && valid_amp_advice_suffix(suffix) {
+                    if let Some(limit) = amp_balance_limit(&format!("Workspace {name}"), remaining)
+                    {
+                        limits.push(limit);
+                        parsed_lines += 1;
+                    }
+                }
+            }
+            continue;
+        }
         let subscription_line = line
             .strip_prefix("Subscription ")
             .and_then(|rest| rest.split_once(": "))
@@ -3692,24 +3727,6 @@ fn parse_amp_usage_at(output: &str, now: DateTime<Utc>) -> Result<AmpUsage> {
                 }
             }
             continue;
-        }
-        let workspace = line
-            .strip_prefix("Workspace ")
-            .and_then(|rest| rest.split_once(": "))
-            .or_else(|| {
-                line.strip_prefix("**Workspace ")
-                    .and_then(|rest| rest.split_once(":** "))
-            });
-        if let Some((name, value)) = workspace {
-            let Some((remaining, suffix)) = value.split_once(" remaining") else {
-                continue;
-            };
-            if valid_amp_name(name) && valid_amp_advice_suffix(suffix) {
-                if let Some(limit) = amp_balance_limit(&format!("Workspace {name}"), remaining) {
-                    limits.push(limit);
-                    parsed_lines += 1;
-                }
-            }
         }
     }
     if signed_out {
@@ -4218,7 +4235,7 @@ fn format_reset(reset: Option<DateTime<Utc>>) -> String {
 
 /// `$1.96`, or `-$0.01` for an overdrawn balance.
 fn usd(value: f64) -> String {
-    if value < 0.0 {
+    if value.is_sign_negative() {
         format!("-${:.2}", -value)
     } else {
         format!("${value:.2}")
@@ -5225,21 +5242,110 @@ mod tests {
         assert!(!amp_provider_subscription_line(
             "**Amp Megawatt Subscription:** 0% other usage and 100% orb usage remaining - resets upon renewal in 18 days"
         ));
+        assert!(!amp_provider_subscription_line(
+            r#"**Workspace Team Subscription "Alpha":** $5.00 remaining"#
+        ));
+    }
+
+    #[test]
+    fn parses_amp_workspace_names_with_colons_and_subscription_text() {
+        let plain_colons = "Workspace Engineering: Platform: $5.00 remaining\n\
+            Workspace Engineering: Overdrawn: -$0.01 remaining";
+        let usage = parse_amp_usage_at(plain_colons, Utc::now()).unwrap();
+        assert!(usage.warning.is_none());
+        assert_eq!(
+            usage
+                .limits
+                .iter()
+                .map(|limit| (limit.name.as_str(), limit.remaining))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Workspace Engineering: Platform", Some(5.0)),
+                ("Workspace Engineering: Overdrawn", Some(-0.01)),
+            ]
+        );
+
+        for line in [
+            "Workspace Team Subscription: $5.00 remaining",
+            "**Workspace Team Subscription:** $5.00 remaining",
+        ] {
+            let usage = parse_amp_usage_at(line, Utc::now()).unwrap();
+            assert!(usage.warning.is_none(), "unexpected warning for {line}");
+            assert_eq!(usage.limits.len(), 1, "expected 1 limit for {line}");
+            assert_eq!(usage.limits[0].name, "Workspace Team Subscription");
+            assert_eq!(usage.limits[0].remaining, Some(5.0));
+        }
+
+        for line in [
+            r#"Workspace Team Subscription "Alpha": $5.00 remaining"#,
+            r#"**Workspace Team Subscription "Alpha":** $5.00 remaining"#,
+        ] {
+            let usage = parse_amp_usage_at(line, Utc::now()).unwrap();
+            assert!(usage.warning.is_none(), "unexpected warning for {line}");
+            assert_eq!(usage.limits.len(), 1, "expected 1 limit for {line}");
+            assert_eq!(
+                usage.limits[0].name,
+                r#"Workspace Team Subscription "Alpha""#
+            );
+            assert_eq!(usage.limits[0].remaining, Some(5.0));
+        }
+    }
+
+    #[test]
+    fn amp_provider_subscription_auth_status_does_not_mark_amp_signed_out() {
+        let provider_auth_only = "**Individual credits:** $1.96 remaining\n\
+            **Claude Subscription \"Work\":** authentication required - https://ampcode.com/settings/model-routing";
+        let usage = parse_amp_usage_at(provider_auth_only, Utc::now()).unwrap();
+        assert!(usage.warning.is_none());
+        assert_eq!(usage.limits.len(), 1);
+        assert_eq!(usage.limits[0].name, "Individual credits");
+        assert_eq!(usage.limits[0].remaining, Some(1.96));
+
+        let with_amp_auth_failure =
+            format!("{provider_auth_only}\nAuthentication required. Run amp login.");
+        let error = parse_amp_usage_at(&with_amp_auth_failure, Utc::now()).unwrap_err();
+        assert_eq!(error.to_string(), AMP_SIGNED_OUT_ERROR);
     }
 
     #[test]
     fn overdrawn_balance_renders_with_the_sign_before_the_dollar() {
-        let limit = amp_balance_limit("Workspace team", "-$0.01").unwrap();
-        assert_eq!(limit.remaining, Some(-0.01));
-        assert_eq!(limit_summary(&limit), "-$0.01");
-        let line = strip_ansi(&render_money_limit(
-            &limit,
-            &Config::default(),
-            false,
-            true,
-            40,
-        ));
-        assert!(line.trim_end().ends_with("-$0.01 remaining"));
+        for (input, expected_remaining, expected_display) in [
+            ("-$0.01", -0.01, "-$0.01"),
+            ("-$0.00", -0.0, "-$0.00"),
+            ("$0.00", 0.0, "$0.00"),
+        ] {
+            let limit = amp_balance_limit("Workspace team", input).unwrap();
+            assert_eq!(limit.remaining, Some(expected_remaining));
+            assert_eq!(
+                limit.remaining.unwrap().is_sign_negative(),
+                expected_remaining.is_sign_negative(),
+                "sign bit mismatch for {input}"
+            );
+            assert_eq!(limit_summary(&limit), expected_display);
+            let full = strip_ansi(&render_money_limit(
+                &limit,
+                &Config::default(),
+                false,
+                true,
+                40,
+            ));
+            assert!(
+                full.trim_end()
+                    .ends_with(&format!("{expected_display} remaining")),
+                "unexpected full line for {input}: {full}"
+            );
+            let compact = strip_ansi(&render_money_limit(
+                &limit,
+                &Config::default(),
+                true,
+                true,
+                40,
+            ));
+            assert!(
+                compact.trim_end().ends_with(expected_display),
+                "unexpected compact line for {input}: {compact}"
+            );
+        }
     }
 
     #[test]

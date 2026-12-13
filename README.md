@@ -315,17 +315,26 @@ falling back to a local Antigravity IDE/App language server):
   or macOS Keychain when `"allowKeychain": true` is set), as well as explicit
   `configDir`, `tokenEnv`, `tokenSecretRef`, or `secretRef` overrides.
   Refreshes expired tokens via `oauth2.googleapis.com/token` when a refresh
-  token and `client_id` (or `ANTIGRAVITY_OAUTH_CLIENT_ID`) are available, and
-  queries `v1internal:retrieveUserQuotaSummary` with fallback to
-  `v1internal:loadCodeAssist` + `v1internal:retrieveUserQuota`.
+  token and `client_id` (or `ANTIGRAVITY_OAUTH_CLIENT_ID`) are available,
+  queries `v1internal:retrieveUserQuotaSummary`, and also calls
+  `v1internal:loadCodeAssist` + `v1internal:retrieveUserQuota`. When the
+  summary succeeds, authoritative summary windows are kept and any distinct
+  Gemini pools not covered by the summary (plus the tier label when absent)
+  are merged from `retrieveUserQuota`; if `retrieveUserQuota` fails, the
+  summary alone is returned. When the summary fails, `retrieveUserQuota` is
+  used on its own.
 - **Local Antigravity IDE/App language server (`"source": "local"` or fallback
   in `"auto"`)**: Finds a running Antigravity IDE or desktop app language
   server process (matching `--app_data_dir` when `configDir` is set), discovers
-  its loopback port, and queries Connect-RPC on `127.0.0.1`
-  (`RetrieveUserQuotaSummary`, falling back to `GetUserStatus` and
-  `GetCommandModelConfigs`). TLS verification is relaxed strictly for
-  `127.0.0.1` self-signed certificates and CSRF tokens are redacted from
-  errors.
+  its loopback port, and queries Connect-RPC on `127.0.0.1`:
+  `RetrieveUserQuotaSummary`, followed by `GetUserStatus` (falling back to
+  `GetCommandModelConfigs` if `GetUserStatus` fails or omits model quota
+  configs). When `RetrieveUserQuotaSummary` succeeds, authoritative summary
+  windows are kept and any distinct Gemini pools not covered by the summary are
+  merged from the model response; if both model calls fail, the summary alone
+  is returned. When the summary fails, the model response is used on its own.
+  TLS verification is relaxed strictly for `127.0.0.1` self-signed certificates
+  and CSRF tokens are redacted from errors.
 
 Ordinary Google AI Studio API keys (`"authType": "api"` or `"source": "api"`)
 do not expose a prepaid balance endpoint and are shown as **unknown**, never as
@@ -335,10 +344,15 @@ zero.
 
 Command Code uses `COMMAND_CODE_API_KEY` (or `tokenEnv`/`tokenSecretRef`) to
 collect the official subscription credit balance and its 5-hour and weekly
-windows. OpenCode Zen accepts the same credential configuration and verifies it
-against Zen's authenticated models endpoint. Zen is pay-as-you-go and currently
-does not publish a balance or monthly-spend-limit endpoint for API keys, so it
-is deliberately shown as **unknown**, never as zero.
+windows. When `monthlyCredits` is reported, each subscription window's usable
+headroom is capped by the remaining monthly balance so a drained subscription
+does not show 100% capacity on an unstarted window; purchased/free extra
+credits remain on their own line, and an omitted monthly balance leaves the
+windows uncapped rather than fabricating zero. OpenCode Zen accepts the same
+credential configuration and verifies it against Zen's authenticated models
+endpoint. Zen is pay-as-you-go and currently does not publish a balance or
+monthly-spend-limit endpoint for API keys, so it is deliberately shown as
+**unknown**, never as zero.
 
 ### Ultramarine (Paper Instruments)
 

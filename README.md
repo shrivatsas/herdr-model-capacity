@@ -22,11 +22,12 @@ Work subscription
 Configured accounts remain visible when collection fails. A previous successful
 value is marked stale with its age (for up to 24 hours); an account with no
 usable cached value is shown as unavailable. A Claude or Codex account whose
-login is gone (no credential, or a refresh token that has expired or been
-revoked, as when a subscription is not renewed) is shown as one dimmed
-"signed out" line in its usual place, with the command to sign back in; it is
-not a fault, so it carries no warning marker and never falls back to a cached
-value.
+login is conclusively gone (no credential, an expired Claude access token with
+no usable refresh token or a refresh rejected with `invalid_grant`, or Codex
+reporting no signed-in account) is shown as one dimmed "signed out" line in its
+usual place, with the command to sign back in when space permits; it is not a
+fault, so it carries no warning marker, clears any cached value, and never falls
+back to stale quota.
 Unknown and unsupported capacity is never rendered as zero.
 
 ## Architecture
@@ -99,6 +100,10 @@ sequenceDiagram
                 S-->>X: provider payload
                 X-->>P: normalized limits
                 P->>C: atomic write (tmp file + rename)
+            else signed out (conclusive)
+                X-->>P: signed out + recovery hint
+                P->>C: remove cached card
+                Note over P: one dimmed signed-out line<br/>never stale or unavailable ⚠
             else failure or timeout
                 S-->>X: error
                 X-->>P: error
@@ -320,17 +325,28 @@ falling back to a local Antigravity IDE/App language server):
   or macOS Keychain when `"allowKeychain": true` is set), as well as explicit
   `configDir`, `tokenEnv`, `tokenSecretRef`, or `secretRef` overrides.
   Refreshes expired tokens via `oauth2.googleapis.com/token` when a refresh
-  token and `client_id` (or `ANTIGRAVITY_OAUTH_CLIENT_ID`) are available, and
-  queries `v1internal:retrieveUserQuotaSummary` with fallback to
-  `v1internal:loadCodeAssist` + `v1internal:retrieveUserQuota`.
+  token and `client_id` (or `ANTIGRAVITY_OAUTH_CLIENT_ID`) are available,
+  queries `v1internal:retrieveUserQuotaSummary`, and also calls
+  `v1internal:loadCodeAssist` + `v1internal:retrieveUserQuota`. Non-Gemini
+  summary groups (such as Claude/GPT windows) come from
+  `retrieveUserQuotaSummary` (Gemini groups in the summary are ignored), while
+  Gemini rows come solely from the per-model pools in `retrieveUserQuota`
+  (plus the tier label when absent). If `retrieveUserQuota` fails, the
+  non-Gemini summary alone is returned; when the summary fails or reports no
+  non-Gemini groups, `retrieveUserQuota` is used on its own.
 - **Local Antigravity IDE/App language server (`"source": "local"` or fallback
   in `"auto"`)**: Finds a running Antigravity IDE or desktop app language
   server process (matching `--app_data_dir` when `configDir` is set), discovers
-  its loopback port, and queries Connect-RPC on `127.0.0.1`
-  (`RetrieveUserQuotaSummary`, falling back to `GetUserStatus` and
-  `GetCommandModelConfigs`). TLS verification is relaxed strictly for
-  `127.0.0.1` self-signed certificates and CSRF tokens are redacted from
-  errors.
+  its loopback port, and queries Connect-RPC on `127.0.0.1`:
+  `RetrieveUserQuotaSummary`, followed by `GetUserStatus` (falling back to
+  `GetCommandModelConfigs` if `GetUserStatus` fails or omits model quota
+  configs). Non-Gemini summary groups come from `RetrieveUserQuotaSummary`
+  (Gemini groups in the summary are ignored), while Gemini rows come solely
+  from the per-model pools in the model response. If both model calls fail,
+  the non-Gemini summary alone is returned; when the summary fails or reports
+  no non-Gemini groups, the model response is used on its own.
+  TLS verification is relaxed strictly for `127.0.0.1` self-signed certificates
+  and CSRF tokens are redacted from errors.
 
 Ordinary Google AI Studio API keys (`"authType": "api"` or `"source": "api"`)
 do not expose a prepaid balance endpoint and are shown as **unknown**, never as
@@ -340,10 +356,15 @@ zero.
 
 Command Code uses `COMMAND_CODE_API_KEY` (or `tokenEnv`/`tokenSecretRef`) to
 collect the official subscription credit balance and its 5-hour and weekly
-windows. OpenCode Zen accepts the same credential configuration and verifies it
-against Zen's authenticated models endpoint. Zen is pay-as-you-go and currently
-does not publish a balance or monthly-spend-limit endpoint for API keys, so it
-is deliberately shown as **unknown**, never as zero.
+windows. When `monthlyCredits` is reported, each subscription window's usable
+headroom is capped by the remaining monthly balance so a drained subscription
+does not show 100% capacity on an unstarted window; purchased/free extra
+credits remain on their own line, and an omitted monthly balance leaves the
+windows uncapped rather than fabricating zero. OpenCode Zen accepts the same
+credential configuration and verifies it against Zen's authenticated models
+endpoint. Zen is pay-as-you-go and currently does not publish a balance or
+monthly-spend-limit endpoint for API keys, so it is deliberately shown as
+**unknown**, never as zero.
 
 ### Ultramarine (Paper Instruments)
 
@@ -439,11 +460,15 @@ client id), then persists the refreshed — and any rotated — token back to th
 same store. This is why the pane keeps reporting live usage between Claude
 Code sessions instead of going stale with `last refresh failed: Claude OAuth
 access token expired`. The refresh token itself may rotate on use; persisting
-it back is what keeps both Claude Code and the next herdr refresh working. If
-no usable refresh token is present (e.g. it too has expired), the plugin
-falls back to the familiar `access token expired` error, meaning you must run
-Claude Code to re-authenticate. Successful values are cached; failures retain
-stale values for at most 24 hours and label their age. Each account refreshes
+it back is what keeps both Claude Code and the next herdr refresh working. While
+the access token is still current, an expired refresh token does not mark the
+account signed out; once the access token has expired and no usable refresh
+token is present (missing, blank, or already expired), or the refresh endpoint
+rejects the grant with `invalid_grant`, the plugin removes any cached quota and
+renders the account as one dimmed "signed out" line with the recovery command
+(for a named Keychain `secretRef`, signing in and updating that named item).
+Successful values are cached; lookup, network, and server failures retain stale
+values for at most 24 hours and label their age. Each account refreshes
 independently — editing one account's `configDir`, `allowKeychain`, or
 `secretRef` only invalidates that account's cache. `allowKeychain` is always
 an explicit opt-in, including when `configDir` is omitted. Ordinary
@@ -452,9 +477,11 @@ Anthropic API keys do not expose a credit-balance endpoint.
 This named-Keychain path is macOS-only, requires the `security` CLI, and
 only recognizes the two payload shapes above; a malformed JSON blob or an
 OAuth object missing `accessToken` falls back to the unsupported-credential-
-type result rather than an error that looks like an outage. A missing
-Keychain item, a non-`macos-keychain` `secretRef` kind, or an expired OAuth
-token remain distinct configuration/auth errors instead.
+type result rather than an error that looks like an outage. A confirmed missing
+named Keychain item or an expired OAuth copy with no usable refresh renders as
+signed out with instructions to sign in and update that item; a
+non-`macos-keychain` `secretRef` kind or a Keychain lookup failure (such as a
+locked Keychain) remains an ordinary configuration/collection error instead.
 
 ### OpenRouter
 

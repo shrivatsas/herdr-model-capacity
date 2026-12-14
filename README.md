@@ -317,22 +317,24 @@ falling back to a local Antigravity IDE/App language server):
   Refreshes expired tokens via `oauth2.googleapis.com/token` when a refresh
   token and `client_id` (or `ANTIGRAVITY_OAUTH_CLIENT_ID`) are available,
   queries `v1internal:retrieveUserQuotaSummary`, and also calls
-  `v1internal:loadCodeAssist` + `v1internal:retrieveUserQuota`. When the
-  summary succeeds, authoritative summary windows are kept and any distinct
-  Gemini pools not covered by the summary (plus the tier label when absent)
-  are merged from `retrieveUserQuota`; if `retrieveUserQuota` fails, the
-  summary alone is returned. When the summary fails, `retrieveUserQuota` is
-  used on its own.
+  `v1internal:loadCodeAssist` + `v1internal:retrieveUserQuota`. Non-Gemini
+  summary groups (such as Claude/GPT windows) come from
+  `retrieveUserQuotaSummary` (Gemini groups in the summary are ignored), while
+  Gemini rows come solely from the per-model pools in `retrieveUserQuota`
+  (plus the tier label when absent). If `retrieveUserQuota` fails, the
+  non-Gemini summary alone is returned; when the summary fails or reports no
+  non-Gemini groups, `retrieveUserQuota` is used on its own.
 - **Local Antigravity IDE/App language server (`"source": "local"` or fallback
   in `"auto"`)**: Finds a running Antigravity IDE or desktop app language
   server process (matching `--app_data_dir` when `configDir` is set), discovers
   its loopback port, and queries Connect-RPC on `127.0.0.1`:
   `RetrieveUserQuotaSummary`, followed by `GetUserStatus` (falling back to
   `GetCommandModelConfigs` if `GetUserStatus` fails or omits model quota
-  configs). When `RetrieveUserQuotaSummary` succeeds, authoritative summary
-  windows are kept and any distinct Gemini pools not covered by the summary are
-  merged from the model response; if both model calls fail, the summary alone
-  is returned. When the summary fails, the model response is used on its own.
+  configs). Non-Gemini summary groups come from `RetrieveUserQuotaSummary`
+  (Gemini groups in the summary are ignored), while Gemini rows come solely
+  from the per-model pools in the model response. If both model calls fail,
+  the non-Gemini summary alone is returned; when the summary fails or reports
+  no non-Gemini groups, the model response is used on its own.
   TLS verification is relaxed strictly for `127.0.0.1` self-signed certificates
   and CSRF tokens are redacted from errors.
 

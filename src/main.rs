@@ -1937,16 +1937,28 @@ fn bearer_headers(token: &str) -> Result<HeaderMap> {
     Ok(headers)
 }
 
-/// A spend window can only be used while credits remain, so the usable share
-/// of the window is capped by the credit balance; otherwise a drained account
-/// with an unstarted window would claim 100% capacity.
-fn commandcode_window(name: &str, value: &Value, balance: f64) -> Option<CapacityLimit> {
+/// A subscription spend window can only be used while monthly credits remain,
+/// so the usable share of the window is capped by the remaining monthly credit
+/// balance when reported; otherwise a drained account with an unstarted window
+/// would claim 100% capacity. Extra purchased/free credits are not subject to
+/// subscription windows and stay on their own balance line. When
+/// `monthly_balance` is `None`, the response did not report a monthly balance,
+/// so the window is left uncapped rather than fabricating zero.
+fn commandcode_window(
+    name: &str,
+    value: &Value,
+    monthly_balance: Option<f64>,
+) -> Option<CapacityLimit> {
     let used = value.get("used")?.as_f64()?;
     let cap = value.get("cap")?.as_f64()?;
     if used < 0.0 || cap <= 0.0 {
         return None;
     }
-    let usable = (cap - used).max(0.0).min(balance.max(0.0));
+    let remaining_window = (cap - used).max(0.0);
+    let usable = match monthly_balance {
+        Some(balance) => remaining_window.min(balance.max(0.0)),
+        None => remaining_window,
+    };
     // An unstarted window reports `resetAt: 0`; that is not a reset time.
     let reset = parse_time(value.get("resetAt")).filter(|time| time.timestamp() > 0);
     let mut limit = quota_limit(
@@ -1960,30 +1972,25 @@ fn commandcode_window(name: &str, value: &Value, balance: f64) -> Option<Capacit
 
 fn parse_commandcode_capacity(payload: &Value, subscription: &Value) -> Result<CollectedCapacity> {
     let credits = payload.get("credits").unwrap_or(payload);
-    let monthly = credits
-        .get("monthlyCredits")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let purchased = credits
-        .get("purchasedCredits")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let free = credits
-        .get("freeCredits")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    if monthly < 0.0 || purchased < 0.0 || free < 0.0 {
+    let monthly = credits.get("monthlyCredits").and_then(Value::as_f64);
+    let purchased = credits.get("purchasedCredits").and_then(Value::as_f64);
+    let free = credits.get("freeCredits").and_then(Value::as_f64);
+    if monthly.is_some_and(|value| value < 0.0)
+        || purchased.is_some_and(|value| value < 0.0)
+        || free.is_some_and(|value| value < 0.0)
+    {
         return Err(anyhow!("Command Code returned a negative credit balance"));
     }
     let mut limits = Vec::new();
-    if monthly > 0.0 {
+    if let Some(monthly_credits) = monthly.filter(|&value| value > 0.0) {
         let total = subscription
             .pointer("/data/monthlyCredits")
             .and_then(Value::as_f64);
-        limits.push(money_limit("monthly credits", monthly, total));
+        limits.push(money_limit("monthly credits", monthly_credits, total));
     }
-    if purchased + free > 0.0 {
-        limits.push(money_limit("extra credits", purchased + free, None));
+    let extra = purchased.unwrap_or(0.0) + free.unwrap_or(0.0);
+    if extra > 0.0 {
+        limits.push(money_limit("extra credits", extra, None));
     }
     if let Some(windows) = payload
         .get("windowLimits")
@@ -1996,13 +2003,13 @@ fn parse_commandcode_capacity(payload: &Value, subscription: &Value) -> Result<C
         {
             if let Some(limit) = windows
                 .get("fiveHour")
-                .and_then(|value| commandcode_window("5h", value, monthly + purchased + free))
+                .and_then(|value| commandcode_window("5h", value, monthly))
             {
                 limits.push(limit);
             }
             if let Some(limit) = windows
                 .get("weekly")
-                .and_then(|value| commandcode_window("7d", value, monthly + purchased + free))
+                .and_then(|value| commandcode_window("7d", value, monthly))
             {
                 limits.push(limit);
             }
@@ -2487,18 +2494,35 @@ fn antigravity_fraction_to_percent(fraction: Option<f64>) -> Result<Option<f64>>
     Ok(Some(clamp_percent(value * 100.0)))
 }
 
-fn antigravity_group_label(group_name: &str, bucket_id: &str) -> String {
-    let combined = format!("{group_name} {bucket_id}").to_ascii_lowercase();
-    if combined.contains("gemini") {
-        "Gemini".into()
-    } else if (combined.contains("claude") && combined.contains("gpt"))
-        || combined.contains("3p")
-        || combined.contains("third")
+fn antigravity_is_gemini_summary_bucket(
+    group_name: &str,
+    group_id: &str,
+    bucket_id: &str,
+    model_id: &str,
+    bucket_display: &str,
+) -> bool {
+    [group_name, group_id, bucket_id, model_id, bucket_display]
+        .into_iter()
+        .any(|field| field.to_ascii_lowercase().contains("gemini"))
+}
+
+fn antigravity_group_label(
+    group_name: &str,
+    group_id: &str,
+    bucket_id: &str,
+    model_id: &str,
+    bucket_display: &str,
+) -> String {
+    let lower = format!("{group_name} {group_id} {bucket_id} {model_id} {bucket_display}")
+        .to_ascii_lowercase();
+    if (lower.contains("claude") && lower.contains("gpt"))
+        || lower.contains("3p")
+        || lower.contains("third")
     {
         "Cl/GPT".into()
-    } else if combined.contains("claude") {
+    } else if lower.contains("claude") {
         "Claude".into()
-    } else if combined.contains("gpt") {
+    } else if lower.contains("gpt") {
         "GPT".into()
     } else {
         let cleaned = group_name
@@ -2587,6 +2611,10 @@ fn antigravity_model_pool(label: &str) -> String {
     }
 }
 
+fn is_antigravity_gemini_pool(name: &str) -> bool {
+    matches!(name, "Gemini Pro" | "Gem Flash" | "Gemini")
+}
+
 fn antigravity_sort_key(name: &str) -> (u8, u8, String) {
     let lower = name.to_ascii_lowercase();
     let family_rank = if lower.contains("gemini pro") || lower.contains("gemini") {
@@ -2610,48 +2638,71 @@ fn antigravity_sort_key(name: &str) -> (u8, u8, String) {
     (family_rank, window_rank, lower)
 }
 
+/// Parses non-Gemini quota groups from `RetrieveUserQuotaSummary`. Gemini
+/// groups in the summary are ignored so Gemini capacity always comes directly
+/// from the per-model quota endpoints as Google reports each pool.
 fn parse_antigravity_quota_summary(data: &Value) -> Result<CollectedCapacity> {
     let root = data.get("response").unwrap_or(data);
     let mut limits = Vec::new();
-    let mut push_bucket = |group_name: &str, single_unnamed: bool, bucket: &Value| -> Result<()> {
-        let bucket_id = bucket
-            .get("bucketId")
-            .or_else(|| bucket.get("bucket_id"))
-            .or_else(|| bucket.get("id"))
-            .or_else(|| bucket.get("modelId"))
-            .or_else(|| bucket.get("model_id"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let window = antigravity_window_label(bucket);
-        let family = antigravity_group_label(group_name, bucket_id);
-        let name = if family.is_empty() || single_unnamed {
-            window
-        } else {
-            format!("{window} · {family}")
-        };
-        let fraction = bucket
-            .get("remainingFraction")
-            .or_else(|| bucket.get("remaining_fraction"))
-            .and_then(Value::as_f64);
-        let remaining_percent = antigravity_fraction_to_percent(fraction)?;
-        let reset = parse_time(bucket.get("resetTime").or_else(|| bucket.get("reset_time")));
-        limits.push(CapacityLimit {
-            name,
-            kind: "quota".into(),
-            unit: "percent".into(),
-            remaining: None,
-            total: None,
-            remaining_percent,
-            resets_at: reset,
-            status: if remaining_percent.is_some() {
-                LimitStatus::Ok
+    let mut push_bucket =
+        |group_name: &str, group_id: &str, single_unnamed: bool, bucket: &Value| -> Result<()> {
+            let bucket_id = bucket
+                .get("bucketId")
+                .or_else(|| bucket.get("bucket_id"))
+                .or_else(|| bucket.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let model_id = bucket
+                .get("modelId")
+                .or_else(|| bucket.get("model_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let bucket_display = bucket
+                .get("displayName")
+                .or_else(|| bucket.get("display_name"))
+                .or_else(|| bucket.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if antigravity_is_gemini_summary_bucket(
+                group_name,
+                group_id,
+                bucket_id,
+                model_id,
+                bucket_display,
+            ) {
+                return Ok(());
+            }
+            let window = antigravity_window_label(bucket);
+            let family =
+                antigravity_group_label(group_name, group_id, bucket_id, model_id, bucket_display);
+            let name = if family.is_empty() || single_unnamed {
+                window
             } else {
-                LimitStatus::Unknown
-            },
-            detail: String::new(),
-        });
-        Ok(())
-    };
+                format!("{window} · {family}")
+            };
+            let fraction = bucket
+                .get("remainingFraction")
+                .or_else(|| bucket.get("remaining_fraction"))
+                .and_then(Value::as_f64);
+            let remaining_percent = antigravity_fraction_to_percent(fraction)?;
+            let reset = parse_time(bucket.get("resetTime").or_else(|| bucket.get("reset_time")));
+            limits.push(CapacityLimit {
+                name,
+                kind: "quota".into(),
+                unit: "percent".into(),
+                remaining: None,
+                total: None,
+                remaining_percent,
+                resets_at: reset,
+                status: if remaining_percent.is_some() {
+                    LimitStatus::Ok
+                } else {
+                    LimitStatus::Unknown
+                },
+                detail: String::new(),
+            });
+            Ok(())
+        };
     if let Some(groups) = root.get("groups").and_then(Value::as_array) {
         let single_group = groups.len() == 1;
         for group in groups {
@@ -2661,12 +2712,18 @@ fn parse_antigravity_quota_summary(data: &Value) -> Result<CollectedCapacity> {
                 .or_else(|| group.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let group_id = group
+                .get("groupId")
+                .or_else(|| group.get("group_id"))
+                .or_else(|| group.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
                 continue;
             };
             let single_unnamed = single_group && group_name.trim().is_empty();
             for bucket in buckets {
-                push_bucket(group_name, single_unnamed, bucket)?;
+                push_bucket(group_name, group_id, single_unnamed, bucket)?;
             }
         }
     } else if let Some(buckets) = root
@@ -2675,14 +2732,14 @@ fn parse_antigravity_quota_summary(data: &Value) -> Result<CollectedCapacity> {
         .and_then(Value::as_array)
     {
         for bucket in buckets {
-            push_bucket("", false, bucket)?;
+            push_bucket("", "", false, bucket)?;
         }
     } else {
         return Err(anyhow!("Antigravity quota summary omitted groups"));
     }
     if limits.is_empty() {
         return Err(anyhow!(
-            "Antigravity quota summary contained no quota buckets"
+            "Antigravity quota summary contained no non-Gemini quota buckets"
         ));
     }
     limits.sort_by(|left, right| {
@@ -2803,29 +2860,22 @@ fn parse_antigravity_model_configs(
     aggregate_antigravity_pool_limits(entries, plan_label, "model_quota")
 }
 
-/// The quota summary only lists groups with 5h/weekly windows (currently the
-/// Claude/GPT group); Gemini quota appears only in the per-model data. Add the
-/// Gemini pools from the per-model data so an exhausted Gemini pool is visible.
-/// Per-model data for the summarized families is not trusted: it can report
-/// full capacity while the shared summary window is partly used.
-fn merge_antigravity_gemini_pools(
+/// Non-Gemini quota windows come from `RetrieveUserQuotaSummary`, while Gemini
+/// rows come solely from per-model quota (`retrieveUserQuota` / `GetUserStatus`
+/// / `GetCommandModelConfigs`), one row per pool as Google reports it.
+fn combine_antigravity_summary_and_gemini(
     mut summary: CollectedCapacity,
     models: CollectedCapacity,
 ) -> CollectedCapacity {
-    let summary_has_gemini = summary
-        .limits
-        .iter()
-        .any(|limit| limit.name.contains("Gemini"));
-    if !summary_has_gemini {
-        summary.limits.extend(
-            models.limits.into_iter().filter(|limit| {
-                matches!(limit.name.as_str(), "Gemini Pro" | "Gem Flash" | "Gemini")
-            }),
-        );
-        summary.limits.sort_by(|left, right| {
-            antigravity_sort_key(&left.name).cmp(&antigravity_sort_key(&right.name))
-        });
-    }
+    summary.limits.extend(
+        models
+            .limits
+            .into_iter()
+            .filter(|limit| is_antigravity_gemini_pool(&limit.name)),
+    );
+    summary.limits.sort_by(|left, right| {
+        antigravity_sort_key(&left.name).cmp(&antigravity_sort_key(&right.name))
+    });
     if summary.credential_label.is_empty() {
         summary.credential_label = models.credential_label;
     }
@@ -2916,38 +2966,34 @@ fn collect_antigravity_from_endpoint_with(
     });
     let status_url =
         format!("{base_url}/exa.language_server_pb.LanguageServerService/GetUserStatus");
-    if let Some(summary) = summary {
-        let models = post(&status_url, metadata_body, headers)
-            .and_then(|payload| parse_antigravity_user_status(&payload));
-        return Ok((
-            match models {
-                Ok(models) => merge_antigravity_gemini_pools(summary, models),
-                Err(_) => summary,
-            },
-            true,
-        ));
-    }
-    let status_err = match post(&status_url, metadata_body.clone(), headers.clone()) {
-        Ok(payload) => match parse_antigravity_user_status(&payload) {
-            Ok(collected) => return Ok((collected, false)),
-            Err(error) => Some(redact(error)),
-        },
-        Err(error) => Some(redact(error)),
-    };
-    let configs_url =
-        format!("{base_url}/exa.language_server_pb.LanguageServerService/GetCommandModelConfigs");
-    match post(&configs_url, metadata_body, headers) {
-        Ok(payload) => {
-            let configs = payload
-                .get("clientModelConfigs")
-                .and_then(Value::as_array)
-                .ok_or_else(|| anyhow!("Antigravity command model configs omitted models"))?;
-            Ok((
-                parse_antigravity_model_configs(configs, String::new())?,
-                false,
-            ))
+    let models = match post(&status_url, metadata_body.clone(), headers.clone())
+        .and_then(|payload| parse_antigravity_user_status(&payload))
+        .map_err(&redact)
+    {
+        Ok(collected) => Ok(collected),
+        Err(status_err) => {
+            let configs_url = format!(
+                "{base_url}/exa.language_server_pb.LanguageServerService/GetCommandModelConfigs"
+            );
+            match post(&configs_url, metadata_body, headers) {
+                Ok(payload) => payload
+                    .get("clientModelConfigs")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow!("Antigravity command model configs omitted models"))
+                    .and_then(|configs| parse_antigravity_model_configs(configs, String::new()))
+                    .map_err(&redact),
+                Err(_) => Err(status_err),
+            }
         }
-        Err(error) => Err(status_err.unwrap_or_else(|| redact(error))),
+    };
+    match (summary, models) {
+        (Some(summary), Ok(models)) => Ok((
+            combine_antigravity_summary_and_gemini(summary, models),
+            true,
+        )),
+        (Some(summary), Err(_)) => Ok((summary, true)),
+        (None, Ok(models)) => Ok((models, false)),
+        (None, Err(error)) => Err(error),
     }
 }
 
@@ -3587,7 +3633,7 @@ fn collect_antigravity_cloudcode_with(
         .map_err(redact)
         .and_then(|payload| parse_antigravity_cloudcode_quota(&payload, tier_label.clone()));
     match (summary, models) {
-        (Some(summary), Ok(models)) => Ok(merge_antigravity_gemini_pools(summary, models)),
+        (Some(summary), Ok(models)) => Ok(combine_antigravity_summary_and_gemini(summary, models)),
         (Some(mut summary), Err(_)) => {
             if summary.credential_label.is_empty() {
                 summary.credential_label = tier_label;
@@ -5250,11 +5296,13 @@ mod tests {
     #[test]
     fn commandcode_windows_are_capped_by_drained_credit_balance() {
         // Live shape: monthly credits nearly drained, windows not yet started
-        // (used 0, resetAt 0). The windows must not claim 100% capacity.
+        // (used 0, resetAt 0). Even with purchased extra credits available, the
+        // subscription windows only govern monthly credits and must not claim
+        // 100% capacity.
         let credits = json!({
             "credits": {
                 "monthlyCredits": 0.0498169406,
-                "purchasedCredits": 0,
+                "purchasedCredits": 20.0,
                 "freeCredits": 0
             },
             "windowLimits": {
@@ -5265,12 +5313,63 @@ mod tests {
         });
         let subscription = json!({"data": {"planId": "individual-goat"}});
         let collected = parse_commandcode_capacity(&credits, &subscription).unwrap();
+        let extra = collected
+            .limits
+            .iter()
+            .find(|l| l.name == "extra credits")
+            .unwrap();
+        assert!((extra.remaining.unwrap() - 20.0).abs() < 1e-9);
         let five_hour = collected.limits.iter().find(|l| l.name == "5h").unwrap();
         let weekly = collected.limits.iter().find(|l| l.name == "7d").unwrap();
         assert!((five_hour.remaining_percent.unwrap() - 0.0498169406 / 14.0 * 100.0).abs() < 1e-9);
         assert!((weekly.remaining_percent.unwrap() - 0.0498169406 / 35.0 * 100.0).abs() < 1e-9);
         assert_eq!(five_hour.resets_at, None);
         assert_eq!(weekly.resets_at, None);
+    }
+
+    #[test]
+    fn commandcode_window_distinguishes_missing_and_explicit_zero_monthly_balance() {
+        let subscription = json!({"data": {"planId": "individual-goat"}});
+
+        // Missing credit fields must not fabricate a 0% window remaining.
+        let missing_credits = json!({
+            "windowLimits": {
+                "limited": true,
+                "fiveHour": {"used": 4.0, "cap": 14.0, "resetAt": "2026-09-20T04:00:00Z"},
+                "weekly": {"used": 10.0, "cap": 35.0, "resetAt": "2026-09-25T04:00:00Z"}
+            }
+        });
+        let collected = parse_commandcode_capacity(&missing_credits, &subscription).unwrap();
+        let five_hour = collected.limits.iter().find(|l| l.name == "5h").unwrap();
+        let weekly = collected.limits.iter().find(|l| l.name == "7d").unwrap();
+        assert!((five_hour.remaining_percent.unwrap() - (100.0 - 4.0 / 14.0 * 100.0)).abs() < 1e-9);
+        assert!((weekly.remaining_percent.unwrap() - (100.0 - 10.0 / 35.0 * 100.0)).abs() < 1e-9);
+
+        // Explicit zero monthlyCredits caps subscription windows to 0% even when
+        // purchased extra credits remain on their own line.
+        let explicit_zero = json!({
+            "credits": {
+                "monthlyCredits": 0.0,
+                "purchasedCredits": 20.0,
+                "freeCredits": 0.0
+            },
+            "windowLimits": {
+                "limited": true,
+                "fiveHour": {"used": 4.0, "cap": 14.0, "resetAt": "2026-09-20T04:00:00Z"},
+                "weekly": {"used": 10.0, "cap": 35.0, "resetAt": "2026-09-25T04:00:00Z"}
+            }
+        });
+        let collected = parse_commandcode_capacity(&explicit_zero, &subscription).unwrap();
+        let extra = collected
+            .limits
+            .iter()
+            .find(|l| l.name == "extra credits")
+            .unwrap();
+        assert!((extra.remaining.unwrap() - 20.0).abs() < 1e-9);
+        let five_hour = collected.limits.iter().find(|l| l.name == "5h").unwrap();
+        let weekly = collected.limits.iter().find(|l| l.name == "7d").unwrap();
+        assert_eq!(five_hour.remaining_percent, Some(0.0));
+        assert_eq!(weekly.remaining_percent, Some(0.0));
     }
 
     #[test]
@@ -7412,6 +7511,11 @@ mod tests {
                                 "window": "5h",
                                 "remainingFraction": 0.0,
                                 "resetTime": "2026-11-20T18:45:00Z"
+                            },
+                            {
+                                "bucketId": "3p-daily",
+                                "displayName": "Daily Limit",
+                                "window": "daily"
                             }
                         ]
                     },
@@ -7438,33 +7542,31 @@ mod tests {
         let collected = parse_antigravity_quota_summary(&payload).unwrap();
         assert_eq!(collected.credential_label, "Google AI Pro");
         assert_eq!(collected.capacity_scope, "subscription_quota");
-        assert_eq!(collected.limits.len(), 4);
-        assert_eq!(collected.limits[0].name, "5h · Gemini");
-        assert!((collected.limits[0].remaining_percent.unwrap() - 93.0).abs() < 1e-6);
+        // Gemini groups in the summary are ignored; only non-Gemini groups are kept.
+        assert_eq!(collected.limits.len(), 3);
+
+        // Explicit 0.0 fraction is distinct from unknown.
+        assert_eq!(collected.limits[0].name, "5h · Cl/GPT");
+        assert_eq!(collected.limits[0].remaining_percent, Some(0.0));
         assert_eq!(collected.limits[0].status, LimitStatus::Ok);
         assert!(collected.limits[0].resets_at.is_some());
 
         // Missing remainingFraction stays Unknown, never fabricated as zero.
-        assert_eq!(collected.limits[1].name, "7d · Gemini");
+        assert_eq!(collected.limits[1].name, "1d · Cl/GPT");
         assert_eq!(collected.limits[1].remaining_percent, None);
         assert_eq!(collected.limits[1].status, LimitStatus::Unknown);
 
-        // Explicit 0.0 fraction is distinct from unknown.
-        assert_eq!(collected.limits[2].name, "5h · Cl/GPT");
-        assert_eq!(collected.limits[2].remaining_percent, Some(0.0));
-        assert_eq!(collected.limits[2].status, LimitStatus::Ok);
-
-        assert_eq!(collected.limits[3].name, "7d · Cl/GPT");
-        assert!((collected.limits[3].remaining_percent.unwrap() - 42.0).abs() < 1e-6);
+        assert_eq!(collected.limits[2].name, "7d · Cl/GPT");
+        assert!((collected.limits[2].remaining_percent.unwrap() - 42.0).abs() < 1e-6);
     }
 
     #[test]
     fn rejects_antigravity_out_of_range_quota_fraction() {
         let negative = json!({
             "groups": [{
-                "displayName": "Gemini Models",
+                "displayName": "Claude and GPT models",
                 "buckets": [{
-                    "bucketId": "gemini-5h",
+                    "bucketId": "3p-5h",
                     "remainingFraction": -0.1
                 }]
             }]
@@ -7811,6 +7913,307 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
     }
 
     #[test]
+    fn antigravity_summary_ignores_gemini_groups_and_shows_per_model_pools() {
+        let oauth = json!({
+            "access_token": "live-access-token",
+            "expiry": (Utc::now() + Duration::hours(1)).to_rfc3339()
+        });
+        let summary = json!({
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.90}]
+                },
+                {
+                    "displayName": "Gemini Pro",
+                    "buckets": [{"bucketId": "gemini-pro-5h", "window": "5h", "remainingFraction": 0.80}]
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.70},
+                        {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.41}
+                    ]
+                }
+            ]
+        });
+
+        // Remote path: Gemini summary groups are ignored; Gemini rows come only
+        // from retrieveUserQuota while non-Gemini windows come from the summary.
+        let remote = collect_antigravity_cloudcode_with(
+            &oauth,
+            &AntigravityOAuthStore::None,
+            |url, _body, _headers| {
+                if url.contains("retrieveUserQuotaSummary") {
+                    Ok(summary.clone())
+                } else if url.contains("loadCodeAssist") {
+                    Ok(json!({"paidTier": {"name": "Google AI Pro"}}))
+                } else {
+                    Ok(json!({
+                        "buckets": [
+                            {"modelId": "claude-opus-5-5-high", "remainingFraction": 1.0},
+                            {"modelId": "gemini-3-flash", "remainingFraction": 0.0},
+                            {"modelId": "gemini-4-hydrogen-sonar", "remainingFraction": 0.0},
+                            {"modelId": "tab_flash_lite_preview", "remainingFraction": 1.0}
+                        ]
+                    }))
+                }
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        let remote_names: Vec<_> = remote.limits.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            remote_names,
+            vec!["Gemini", "Gem Flash", "5h · Cl/GPT", "7d · Cl/GPT"]
+        );
+        assert_eq!(remote.limits[0].remaining_percent, Some(0.0));
+        assert_eq!(remote.limits[1].remaining_percent, Some(0.0));
+        assert!((remote.limits[2].remaining_percent.unwrap() - 41.0).abs() < 1e-6);
+        assert!((remote.limits[3].remaining_percent.unwrap() - 70.0).abs() < 1e-6);
+
+        // Local path: same rule through GetUserStatus.
+        let (local, is_summary) = collect_antigravity_from_endpoint_with(
+            "https://127.0.0.1:45123",
+            None,
+            |url, _body, _headers| {
+                if url.ends_with("RetrieveUserQuotaSummary") {
+                    Ok(summary.clone())
+                } else {
+                    Ok(json!({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
+                        {"label": "Gemini 4 Hydrogen Sonar", "quotaInfo": {"remainingFraction": 0.0}},
+                        {"label": "Gemini 3 Flash", "quotaInfo": {"remainingFraction": 0.0}},
+                        {"label": "Claude Opus 5.5", "quotaInfo": {"remainingFraction": 1.0}}
+                    ]}}}))
+                }
+            },
+        )
+        .unwrap();
+        assert!(is_summary);
+        let local_names: Vec<_> = local.limits.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            local_names,
+            vec!["Gemini", "Gem Flash", "5h · Cl/GPT", "7d · Cl/GPT"]
+        );
+        assert_eq!(local.limits[0].remaining_percent, Some(0.0));
+        assert_eq!(local.limits[1].remaining_percent, Some(0.0));
+        assert!((local.limits[2].remaining_percent.unwrap() - 41.0).abs() < 1e-6);
+        assert!((local.limits[3].remaining_percent.unwrap() - 70.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn antigravity_round3_summary_cases_show_each_per_model_pool_once() {
+        let oauth = json!({
+            "access_token": "live-access-token",
+            "expiry": (Utc::now() + Duration::hours(1)).to_rfc3339()
+        });
+
+        // Case 1: flat summary naming `gemini-2.5-pro` at 80% is ignored so the
+        // exhausted `gemini-3.1-pro` (0%) is visible in the per-model Pro pool.
+        let flat_pro_summary = json!({
+            "buckets": [{
+                "modelId": "gemini-2.5-pro",
+                "window": "5h",
+                "remainingFraction": 0.80
+            }]
+        });
+        assert!(parse_antigravity_quota_summary(&flat_pro_summary).is_err());
+
+        let case1_remote = collect_antigravity_cloudcode_with(
+            &oauth,
+            &AntigravityOAuthStore::None,
+            |url, _body, _headers| {
+                if url.contains("retrieveUserQuotaSummary") {
+                    Ok(flat_pro_summary.clone())
+                } else if url.contains("loadCodeAssist") {
+                    Ok(json!({"paidTier": {"name": "Google AI Pro"}}))
+                } else {
+                    Ok(json!({
+                        "buckets": [
+                            {"modelId": "gemini-2.5-pro", "remainingFraction": 1.0},
+                            {"modelId": "gemini-3.1-pro", "remainingFraction": 0.0}
+                        ]
+                    }))
+                }
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        let case1_remote_names: Vec<_> = case1_remote
+            .limits
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(case1_remote_names, vec!["Gemini Pro"]);
+        assert_eq!(case1_remote.limits[0].remaining_percent, Some(0.0));
+
+        let (case1_local, is_summary) = collect_antigravity_from_endpoint_with(
+            "https://127.0.0.1:45123",
+            None,
+            |url, _body, _headers| {
+                if url.ends_with("RetrieveUserQuotaSummary") {
+                    Ok(flat_pro_summary.clone())
+                } else {
+                    Ok(
+                        json!({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
+                            {"label": "Gemini 2.5 Pro", "quotaInfo": {"remainingFraction": 1.0}},
+                            {"label": "Gemini 3.1 Pro", "quotaInfo": {"remainingFraction": 0.0}}
+                        ]}}}),
+                    )
+                }
+            },
+        )
+        .unwrap();
+        assert!(!is_summary);
+        let case1_local_names: Vec<_> =
+            case1_local.limits.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(case1_local_names, vec!["Gemini Pro"]);
+        assert_eq!(case1_local.limits[0].remaining_percent, Some(0.0));
+
+        // Case 2a & 2b: summary groups named `Gemini Pro and Flash` or `Gemini Pro`
+        // with an opaque `modelId` are both ignored; every per-model Gemini pool
+        // appears once alongside non-Gemini summary windows.
+        for gemini_summary_with_clgpt in [
+            json!({
+                "groups": [
+                    {
+                        "displayName": "Gemini Pro and Flash",
+                        "buckets": [{"bucketId": "gemini-pro-5h", "window": "5h", "remainingFraction": 0.80}]
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.65}]
+                    }
+                ]
+            }),
+            json!({
+                "groups": [
+                    {
+                        "displayName": "Gemini Pro",
+                        "buckets": [{
+                            "bucketId": "gemini-pro-5h",
+                            "modelId": "opaque-model-id",
+                            "window": "5h",
+                            "remainingFraction": 0.10
+                        }]
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.65}]
+                    }
+                ]
+            }),
+        ] {
+            let remote = collect_antigravity_cloudcode_with(
+                &oauth,
+                &AntigravityOAuthStore::None,
+                |url, _body, _headers| {
+                    if url.contains("retrieveUserQuotaSummary") {
+                        Ok(gemini_summary_with_clgpt.clone())
+                    } else if url.contains("loadCodeAssist") {
+                        Ok(json!({"paidTier": {"name": "Google AI Pro"}}))
+                    } else {
+                        Ok(json!({
+                            "buckets": [
+                                {"modelId": "gemini-3.1-pro", "remainingFraction": 1.0},
+                                {"modelId": "gemini-3-flash", "remainingFraction": 0.0},
+                                {"modelId": "claude-opus-5-5-high", "remainingFraction": 1.0}
+                            ]
+                        }))
+                    }
+                },
+                |_| unreachable!(),
+            )
+            .unwrap();
+            let remote_names: Vec<_> = remote.limits.iter().map(|l| l.name.as_str()).collect();
+            assert_eq!(remote_names, vec!["Gemini Pro", "Gem Flash", "5h · Cl/GPT"]);
+            assert!((remote.limits[0].remaining_percent.unwrap() - 100.0).abs() < 1e-6);
+            assert_eq!(remote.limits[1].remaining_percent, Some(0.0));
+            assert!((remote.limits[2].remaining_percent.unwrap() - 65.0).abs() < 1e-6);
+
+            let (local, is_summary) = collect_antigravity_from_endpoint_with(
+                "https://127.0.0.1:45123",
+                None,
+                |url, _body, _headers| {
+                    if url.ends_with("RetrieveUserQuotaSummary") {
+                        Ok(gemini_summary_with_clgpt.clone())
+                    } else {
+                        Ok(json!({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
+                            {"label": "Gemini 3.1 Pro (High)", "quotaInfo": {"remainingFraction": 1.0}},
+                            {"label": "Gemini 3 Flash", "quotaInfo": {"remainingFraction": 0.0}},
+                            {"label": "Claude Opus 5.5", "quotaInfo": {"remainingFraction": 1.0}}
+                        ]}}}))
+                    }
+                },
+            )
+            .unwrap();
+            assert!(is_summary);
+            let local_names: Vec<_> = local.limits.iter().map(|l| l.name.as_str()).collect();
+            assert_eq!(local_names, vec!["Gemini Pro", "Gem Flash", "5h · Cl/GPT"]);
+            assert!((local.limits[0].remaining_percent.unwrap() - 100.0).abs() < 1e-6);
+            assert_eq!(local.limits[1].remaining_percent, Some(0.0));
+            assert!((local.limits[2].remaining_percent.unwrap() - 65.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn antigravity_local_summary_falls_back_to_command_model_configs_and_keeps_summary() {
+        // GetUserStatus omits clientModelConfigs; GetCommandModelConfigs provides
+        // exhausted Gemini Pro to merge with the saved summary.
+        let (collected, is_summary) = collect_antigravity_from_endpoint_with(
+            "https://127.0.0.1:45123",
+            None,
+            |url, _body, _headers| {
+                if url.ends_with("RetrieveUserQuotaSummary") {
+                    Ok(json!({"groups": [{
+                        "displayName": "Claude and GPT models",
+                        "buckets": [{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.75}]
+                    }]}))
+                } else if url.ends_with("GetUserStatus") {
+                    Ok(json!({"userStatus": {}}))
+                } else {
+                    assert!(url.ends_with("GetCommandModelConfigs"));
+                    Ok(json!({"clientModelConfigs": [
+                        {"label": "Gemini 3.1 Pro (High)", "quotaInfo": {"remainingFraction": 0.0}},
+                        {"label": "Claude Opus 5.5", "quotaInfo": {"remainingFraction": 1.0}}
+                    ]}))
+                }
+            },
+        )
+        .unwrap();
+        assert!(is_summary);
+        let names: Vec<_> = collected.limits.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["Gemini Pro", "5h · Cl/GPT"]);
+        assert_eq!(collected.limits[0].remaining_percent, Some(0.0));
+        assert!((collected.limits[1].remaining_percent.unwrap() - 75.0).abs() < 1e-6);
+
+        // When both model endpoints fail, the saved summary is still returned.
+        let (summary_only, is_summary) = collect_antigravity_from_endpoint_with(
+            "https://127.0.0.1:45123",
+            None,
+            |url, _body, _headers| {
+                if url.ends_with("RetrieveUserQuotaSummary") {
+                    Ok(json!({"groups": [{
+                        "displayName": "Claude and GPT models",
+                        "buckets": [{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.75}]
+                    }]}))
+                } else {
+                    Err(anyhow!("HTTP 500: unavailable"))
+                }
+            },
+        )
+        .unwrap();
+        assert!(is_summary);
+        let names: Vec<_> = summary_only
+            .limits
+            .iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["5h · Cl/GPT"]);
+        assert!((summary_only.limits[0].remaining_percent.unwrap() - 75.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn antigravity_config_validation_and_api_unknown_balance() {
         let config: Config = serde_json::from_value(json!({
             "accounts": [
@@ -7917,19 +8320,26 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
         .unwrap();
         assert!(antigravity_oauth_expiry(&refreshed_go).is_some_and(|exp| exp > Utc::now()));
 
-        // Flat buckets array in quota summary fallback.
+        // Flat buckets array in quota summary fallback keeps non-Gemini buckets
+        // and ignores Gemini buckets.
         let flat_summary = json!({
             "buckets": [
                 {
                     "bucketId": "gemini-5h",
                     "remainingFraction": 0.88,
                     "resetTime": "2026-11-21T15:00:00Z"
+                },
+                {
+                    "bucketId": "3p-5h",
+                    "remainingFraction": 0.41,
+                    "resetTime": "2026-11-21T15:00:00Z"
                 }
             ]
         });
         let parsed = parse_antigravity_quota_summary(&flat_summary).unwrap();
-        assert_eq!(parsed.limits[0].name, "5h · Gemini");
-        assert!((parsed.limits[0].remaining_percent.unwrap() - 88.0).abs() < 1e-6);
+        assert_eq!(parsed.limits.len(), 1);
+        assert_eq!(parsed.limits[0].name, "5h · Cl/GPT");
+        assert!((parsed.limits[0].remaining_percent.unwrap() - 41.0).abs() < 1e-6);
     }
 
     #[test]

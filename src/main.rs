@@ -68,6 +68,29 @@ enum LimitStatus {
     Unknown,
     Unavailable,
     Stale,
+    /// The account is configured but its login is conclusively gone (for
+    /// example a subscription that was not renewed). Not a fault: rendered as
+    /// one dimmed line, and never backed by a stale cached value.
+    SignedOut,
+}
+
+/// A conclusive "no usable login" collection result. `hint` says how to sign
+/// back in; it never carries raw provider output.
+#[derive(Debug)]
+struct SignedOut {
+    hint: String,
+}
+
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "signed out · {}", self.hint)
+    }
+}
+
+impl std::error::Error for SignedOut {}
+
+fn signed_out(hint: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(SignedOut { hint: hint.into() })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -209,6 +232,71 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// The inverse of `expand_home`, for short paths in sign-in hints.
+fn display_home(path: &Path) -> String {
+    match path.strip_prefix(home_dir()) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+fn is_shell_safe_unquoted(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_' | b'@' | b'+')
+        })
+}
+
+fn shell_quote_single(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Format a path as a single POSIX shell assignment value while preserving
+/// leading `~` expansion (`CLAUDE_CONFIG_DIR=~/'Claude Work'`).
+fn shell_assignment_path(path: &Path) -> String {
+    let displayed = display_home(path);
+    if displayed == "~" {
+        return displayed;
+    }
+    if let Some(rest) = displayed.strip_prefix("~/") {
+        if is_shell_safe_unquoted(rest) {
+            return displayed;
+        }
+        return format!("~/{}", shell_quote_single(rest));
+    }
+    if is_shell_safe_unquoted(&displayed) {
+        displayed
+    } else {
+        shell_quote_single(&displayed)
+    }
+}
+
+fn claude_login_hint(dir: &Path) -> String {
+    format!(
+        "CLAUDE_CONFIG_DIR={} claude /login",
+        shell_assignment_path(dir)
+    )
+}
+
+fn claude_secret_ref_login_hint(reference: &SecretRef, config_dir: Option<&Path>) -> String {
+    let login = match config_dir {
+        Some(dir) => claude_login_hint(&expand_home(dir)),
+        None => "claude /login".into(),
+    };
+    format!(
+        "{login} then update Keychain {}/{}",
+        reference.service, reference.account
+    )
+}
+
+fn codex_login_hint(home: &Path) -> String {
+    format!(
+        "CODEX_HOME={} codex login",
+        shell_assignment_path(&expand_home(home))
+    )
+}
+
 fn expand_home(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     let text = path.to_string_lossy();
@@ -277,106 +365,177 @@ fn claude_config_dir(spec: &AccountSpec) -> PathBuf {
     home_dir().join(".claude")
 }
 
-/// Resolve a Claude OAuth credential the same way Claude Code does.
+/// Confirmed absence of a macOS Keychain generic-password item
+/// (`security` exit status 44 / `errSecItemNotFound`), distinct from lookup
+/// errors such as a locked Keychain or denied authorization.
+#[derive(Debug)]
+struct KeychainItemNotFound;
+
+impl std::fmt::Display for KeychainItemNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no macOS Keychain item for the configured service and account"
+        )
+    }
+}
+
+impl std::error::Error for KeychainItemNotFound {}
+
+const MACOS_KEYCHAIN_ITEM_NOT_FOUND_EXIT: i32 = 44;
+
+fn classify_keychain_lookup(
+    status_code: Option<i32>,
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    if success {
+        return Ok(Some(stdout));
+    }
+    if status_code == Some(MACOS_KEYCHAIN_ITEM_NOT_FOUND_EXIT) {
+        return Ok(None);
+    }
+    let detail = String::from_utf8_lossy(stderr).trim().to_string();
+    if detail.is_empty() {
+        Err(anyhow!(
+            "macOS Keychain lookup failed (exit {})",
+            status_code.map_or_else(|| "signal".into(), |code| code.to_string())
+        ))
+    } else {
+        Err(anyhow!("macOS Keychain lookup failed: {detail}"))
+    }
+}
+
+fn extract_claude_oauth_entry(root: &Value, source: &str) -> Result<Option<Value>> {
+    if !root.is_object() {
+        return Err(anyhow!("{source} must contain a JSON object"));
+    }
+    match root.get("claudeAiOauth") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) if map.is_empty() => Ok(None),
+        Some(oauth @ Value::Object(_)) => match oauth.get("accessToken") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(token)) if token.trim().is_empty() => Ok(None),
+            Some(Value::String(_)) => Ok(Some(oauth.clone())),
+            Some(_) => Err(anyhow!("{source} has non-string accessToken")),
+        },
+        Some(_) => Err(anyhow!("{source} has invalid claudeAiOauth entry")),
+    }
+}
+
+fn read_claude_credentials_file(path: &Path) -> Result<Option<Value>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read Claude credential file {}", path.display()));
+        }
+    };
+    let root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("parse Claude credential file {}", path.display()))?;
+    extract_claude_oauth_entry(&root, &format!("Claude credential file {}", path.display()))
+}
+
+struct ClaudeCredentials {
+    /// Every credential worth trying, current access tokens first.
+    candidates: Vec<(Value, ClaudeCredentialStore)>,
+    /// An unreadable or malformed credential file or Keychain item. It may hold
+    /// a login, so it is reported instead of "signed out" when no candidate
+    /// works. The file's error wins.
+    store_error: Option<anyhow::Error>,
+}
+
+/// Resolve Claude OAuth credentials from the stores Claude Code uses.
 ///
 /// On macOS, when `CLAUDE_CONFIG_DIR` points somewhere other than the default
 /// `~/.claude`, Claude Code stores the OAuth payload in a *namespaced*
 /// Keychain item: `Claude Code-credentials-<sha256(abs_config_dir)[:8]>`. The
 /// default config dir keeps the un-suffixed `Claude Code-credentials` service.
 ///
-/// Returns the OAuth payload *and* the store it came from, so a refreshed
-/// access token can be persisted back to the same place Claude Code keeps it.
-fn claude_credentials(
-    config_dir: &Path,
-    allow_keychain: bool,
-) -> Option<(Value, ClaudeCredentialStore)> {
-    let resolved = expand_home(config_dir);
-    let file = resolved.join(".credentials.json");
-    let file_oauth = read_json(&file).and_then(|root| root.get("claudeAiOauth").cloned());
-    if let Some(oauth) = file_oauth
-        .as_ref()
-        .filter(|oauth| claude_oauth_access_token_is_current(oauth))
-        .cloned()
-    {
-        return Some((oauth, ClaudeCredentialStore::File(file)));
-    }
-    if !allow_keychain || !cfg!(target_os = "macos") {
-        return file_oauth
-            .filter(|oauth| oauth.get("accessToken").and_then(Value::as_str).is_some())
-            .map(|oauth| (oauth, ClaudeCredentialStore::File(file)));
-    }
-    let default_dir = home_dir().join(".claude");
-    let service = if resolved == default_dir {
-        "Claude Code-credentials".to_string()
-    } else {
-        let fingerprint = claude_config_dir_fingerprint(&resolved);
-        format!("Claude Code-credentials-{fingerprint}")
-    };
-    let output = Command::new("security")
-        .args(["find-generic-password", "-s", &service, "-w"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let keychain_oauth = serde_json::from_slice::<Value>(&output.stdout)
-        .ok()?
-        .get("claudeAiOauth")
-        .cloned();
-    if let Some((oauth, from_keychain)) =
-        preferred_current_claude_oauth(file_oauth.clone(), keychain_oauth.clone())
-    {
-        return Some(if from_keychain {
-            (
-                oauth,
-                ClaudeCredentialStore::Keychain {
-                    service,
-                    account: None,
-                },
+/// A current file token is used alone. Otherwise an opted-in Keychain is read
+/// too, even when the file is unreadable. A Keychain lookup failure is an error,
+/// while a malformed item still lets the file credential be tried.
+fn claude_credentials(config_dir: &Path, allow_keychain: bool) -> Result<ClaudeCredentials> {
+    claude_credentials_with(
+        config_dir,
+        allow_keychain,
+        cfg!(target_os = "macos"),
+        |service| {
+            let output = Command::new("security")
+                .args(["find-generic-password", "-s", service, "-w"])
+                .output()
+                .context("read macOS Keychain Claude credential")?;
+            classify_keychain_lookup(
+                output.status.code(),
+                output.status.success(),
+                output.stdout,
+                &output.stderr,
             )
-        } else {
-            (oauth, ClaudeCredentialStore::File(file))
-        });
-    }
-
-    // Neither access token is current. Prefer the file so its stored refresh
-    // token can be used by the refresh path, then fall back to Keychain.
-    file_oauth
-        .filter(|oauth| oauth.get("accessToken").and_then(Value::as_str).is_some())
-        .map(|oauth| (oauth, ClaudeCredentialStore::File(file)))
-        .or_else(|| {
-            keychain_oauth
-                .filter(|oauth| oauth.get("accessToken").and_then(Value::as_str).is_some())
-                .map(|oauth| {
-                    (
-                        oauth,
-                        ClaudeCredentialStore::Keychain {
-                            service,
-                            account: None,
-                        },
-                    )
-                })
-        })
+        },
+    )
 }
 
-/// A current Keychain token wins over an expired config-directory token. The
-/// boolean is true when the selected value came from Keychain.
-fn preferred_current_claude_oauth(
-    file_oauth: Option<Value>,
-    keychain_oauth: Option<Value>,
-) -> Option<(Value, bool)> {
-    file_oauth
-        .filter(claude_oauth_access_token_is_current)
-        .map(|oauth| (oauth, false))
-        .or_else(|| {
-            keychain_oauth
-                .filter(claude_oauth_access_token_is_current)
-                .map(|oauth| (oauth, true))
-        })
+fn claude_credentials_with(
+    config_dir: &Path,
+    allow_keychain: bool,
+    is_macos: bool,
+    lookup_keychain: impl FnOnce(&str) -> Result<Option<Vec<u8>>>,
+) -> Result<ClaudeCredentials> {
+    let resolved = expand_home(config_dir);
+    let file = resolved.join(".credentials.json");
+    let (file_oauth, mut store_error) = match read_claude_credentials_file(&file) {
+        Ok(oauth) => (oauth, None),
+        Err(error) => (None, Some(error)),
+    };
+    let file_is_current = file_oauth
+        .as_ref()
+        .is_some_and(claude_oauth_access_token_is_current);
+    let mut candidates: Vec<_> = file_oauth
+        .map(|oauth| (oauth, ClaudeCredentialStore::File(file)))
+        .into_iter()
+        .collect();
+    if !file_is_current && allow_keychain && is_macos {
+        let default_dir = home_dir().join(".claude");
+        let service = if resolved == default_dir {
+            "Claude Code-credentials".to_string()
+        } else {
+            let fingerprint = claude_config_dir_fingerprint(&resolved);
+            format!("Claude Code-credentials-{fingerprint}")
+        };
+        if let Some(bytes) = lookup_keychain(&service)? {
+            let source = format!("macOS Keychain item {service}");
+            match serde_json::from_slice::<Value>(&bytes)
+                .with_context(|| format!("parse {source}"))
+                .and_then(|root| extract_claude_oauth_entry(&root, &source))
+            {
+                Ok(Some(oauth)) => {
+                    let store = ClaudeCredentialStore::Keychain {
+                        service,
+                        account: None,
+                    };
+                    candidates.push((oauth, store));
+                }
+                Ok(None) => {}
+                Err(error) => store_error = store_error.or(Some(error)),
+            }
+        }
+        // Stable: the file stays ahead of the Keychain unless only the latter
+        // is current.
+        candidates.sort_by_key(|(oauth, _)| !claude_oauth_access_token_is_current(oauth));
+    }
+    Ok(ClaudeCredentials {
+        candidates,
+        store_error,
+    })
 }
 
 fn claude_oauth_access_token_is_current(oauth: &Value) -> bool {
-    oauth.get("accessToken").and_then(Value::as_str).is_some()
+    oauth
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.trim().is_empty())
         && !parse_time(oauth.get("expiresAt")).is_some_and(|expires| expires <= Utc::now())
 }
 
@@ -442,12 +601,15 @@ fn resolve_secret_ref(reference: &SecretRef) -> Result<String> {
             ])
             .output()
             .context("read macOS Keychain secret")?;
-        if !output.status.success() {
-            return Err(anyhow!(
-                "no macOS Keychain item for the configured service and account"
-            ));
+        match classify_keychain_lookup(
+            output.status.code(),
+            output.status.success(),
+            output.stdout,
+            &output.stderr,
+        )? {
+            Some(stdout) => String::from_utf8(stdout).context("macOS Keychain secret is not UTF-8"),
+            None => Err(anyhow::Error::new(KeychainItemNotFound)),
         }
-        String::from_utf8(output.stdout).context("macOS Keychain secret is not UTF-8")
     })
 }
 
@@ -724,6 +886,44 @@ fn get_json(url: &str, headers: HeaderMap) -> Result<Value> {
     response.json().context("parse provider response")
 }
 
+/// Structured HTTP non-2xx error preserving the status code and parsed OAuth
+/// `error` field before truncating the diagnostic body.
+#[derive(Debug)]
+struct HttpStatusError {
+    status: u16,
+    oauth_error: Option<String>,
+    detail: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}: {}", self.status, self.detail)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+fn http_status_error(status: u16, body: &str) -> anyhow::Error {
+    let oauth_error = serde_json::from_str::<Value>(body).ok().and_then(|value| {
+        value
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let detail = body.chars().take(300).collect::<String>();
+    anyhow::Error::new(HttpStatusError {
+        status,
+        oauth_error,
+        detail,
+    })
+}
+
+fn is_oauth_invalid_grant(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<HttpStatusError>().is_some_and(|http| {
+        matches!(http.status, 400 | 401) && http.oauth_error.as_deref() == Some("invalid_grant")
+    })
+}
+
 fn post_json(url: &str, body: Value, mut headers: HeaderMap) -> Result<Value> {
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
     if !headers.contains_key(USER_AGENT) {
@@ -740,13 +940,8 @@ fn post_json(url: &str, body: Value, mut headers: HeaderMap) -> Result<Value> {
         .with_context(|| format!("POST {url}"))?;
     let status = response.status();
     if !status.is_success() {
-        let detail = response
-            .text()
-            .unwrap_or_default()
-            .chars()
-            .take(300)
-            .collect::<String>();
-        return Err(anyhow!("HTTP {}: {}", status.as_u16(), detail));
+        let body = response.text().unwrap_or_default();
+        return Err(http_status_error(status.as_u16(), &body));
     }
     response.json().context("parse provider response")
 }
@@ -814,12 +1009,35 @@ fn collect_anthropic(spec: &AccountSpec) -> Result<Vec<CapacityLimit>> {
         ));
     }
     if let Some(reference) = &spec.secret_ref {
-        return collect_anthropic_secret_ref_with(reference, resolve_secret_ref, get_json);
+        return collect_anthropic_secret_ref_with_refresh(
+            reference,
+            spec.config_dir.as_deref(),
+            resolve_secret_ref,
+            get_json,
+            refresh_claude_oauth,
+        );
     }
     let dir = claude_config_dir(spec);
-    let (oauth, store) = claude_credentials(&dir, spec.allow_keychain)
-        .ok_or_else(|| anyhow!("no Claude OAuth credential in {}", dir.display()))?;
-    claude_usage_with_refresh(&oauth, &store, get_json, refresh_claude_oauth)
+    let hint = claude_login_hint(&dir);
+    let credentials = claude_credentials(&dir, spec.allow_keychain)?;
+    collect_claude_credentials(credentials, &hint, get_json, refresh_claude_oauth)
+}
+
+/// Try each credential in turn: a login is gone only when every store's
+/// credential is. Any other failure is reported as it is.
+fn collect_claude_credentials(
+    credentials: ClaudeCredentials,
+    hint: &str,
+    mut request: impl FnMut(&str, HeaderMap) -> Result<Value>,
+    mut refresh: impl FnMut(&Value) -> Result<Value>,
+) -> Result<Vec<CapacityLimit>> {
+    for (oauth, store) in &credentials.candidates {
+        match claude_usage_with_refresh(oauth, store, &mut request, &mut refresh) {
+            Err(error) if error.is::<SignedOut>() => {}
+            result => return result,
+        }
+    }
+    Err(credentials.store_error.unwrap_or_else(|| signed_out(hint)))
 }
 
 /// A named Keychain credential may hold either a copy of a Claude Code OAuth
@@ -827,16 +1045,44 @@ fn collect_anthropic(spec: &AccountSpec) -> Result<Vec<CapacityLimit>> {
 /// setup-token-style secret that authenticates inference but is rejected by
 /// the OAuth usage endpoint. The two are distinguished by shape, never by
 /// guessing from the account/service selector.
+#[cfg_attr(not(test), allow(dead_code))]
 fn collect_anthropic_secret_ref_with(
     reference: &SecretRef,
     secret_lookup: impl FnOnce(&SecretRef) -> Result<String>,
     request: impl FnMut(&str, HeaderMap) -> Result<Value>,
 ) -> Result<Vec<CapacityLimit>> {
-    let secret = secret_lookup(reference)?;
+    collect_anthropic_secret_ref_with_refresh(
+        reference,
+        None,
+        secret_lookup,
+        request,
+        refresh_claude_oauth,
+    )
+}
+
+fn collect_anthropic_secret_ref_with_refresh(
+    reference: &SecretRef,
+    config_dir: Option<&Path>,
+    secret_lookup: impl FnOnce(&SecretRef) -> Result<String>,
+    request: impl FnMut(&str, HeaderMap) -> Result<Value>,
+    refresh: impl FnOnce(&Value) -> Result<Value>,
+) -> Result<Vec<CapacityLimit>> {
+    let hint = claude_secret_ref_login_hint(reference, config_dir);
+    let secret = match secret_lookup(reference) {
+        Ok(secret) => secret,
+        Err(error) if error.is::<KeychainItemNotFound>() => return Err(signed_out(&hint)),
+        Err(error) => return Err(error),
+    };
     match parse_claude_oauth_secret(&secret) {
         Some(oauth) => {
             let store = ClaudeCredentialStore::from_secret_ref(reference);
-            claude_usage_with_refresh(&oauth, &store, request, refresh_claude_oauth)
+            claude_usage_with_refresh(&oauth, &store, request, refresh).map_err(|error| {
+                if error.is::<SignedOut>() {
+                    signed_out(&hint)
+                } else {
+                    error
+                }
+            })
         }
         None => Ok(vec![unsupported_claude_credential_limit()]),
     }
@@ -848,6 +1094,7 @@ fn parse_claude_oauth_secret(secret: &str) -> Option<Value> {
     oauth
         .get("accessToken")
         .and_then(Value::as_str)
+        .filter(|token| !token.trim().is_empty())
         .is_some()
         .then_some(oauth)
 }
@@ -904,6 +1151,7 @@ fn redact_claude_error(error: anyhow::Error, token: &str) -> anyhow::Error {
 /// the short-lived access token itself using the refresh token Claude Code
 /// stored alongside it, instead of failing collection every time the access
 /// token expires between Claude Code sessions.
+#[derive(Debug)]
 enum ClaudeCredentialStore {
     /// Cannot persist (credential supplied inline for a probe, or persistence
     /// disabled). A refreshed token is still used for the current collection.
@@ -1037,6 +1285,8 @@ fn refresh_claude_oauth_with(
     let refresh_token = oauth
         .get("refreshToken")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
         .ok_or_else(|| anyhow!("no refresh token to refresh Claude OAuth access token"))?;
     if let Some(expires) = parse_time(oauth.get("refreshTokenExpiresAt")) {
         if expires <= Utc::now() {
@@ -1059,8 +1309,13 @@ fn refresh_claude_oauth_with(
     if let Some(scope) = scope {
         body["scope"] = json!(scope);
     }
-    let response = post(CLAUDE_OAUTH_TOKEN_URL, body, HeaderMap::new())
-        .map_err(|error| redact_claude_error(error, refresh_token))?;
+    let response = post(CLAUDE_OAUTH_TOKEN_URL, body, HeaderMap::new()).map_err(|error| {
+        if is_oauth_invalid_grant(&error) {
+            signed_out("run Claude Code to sign in again")
+        } else {
+            redact_claude_error(error, refresh_token)
+        }
+    })?;
     let access_token = response
         .get("access_token")
         .and_then(Value::as_str)
@@ -1072,7 +1327,12 @@ fn refresh_claude_oauth_with(
         .unwrap_or(3600.0);
     let mut merged = oauth.clone();
     merged["accessToken"] = json!(access_token);
-    if let Some(new_rt) = response.get("refresh_token").and_then(Value::as_str) {
+    if let Some(new_rt) = response
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
         merged["refreshToken"] = json!(new_rt);
     }
     merged["expiresAt"] = json!(now_ms + (expires_in * 1000.0) as i64);
@@ -1096,9 +1356,9 @@ fn refresh_claude_oauth(oauth: &Value) -> Result<Value> {
 /// Collect Claude usage, refreshing the access token first if it has expired
 /// and a usable refresh token is available. A successful refresh is
 /// persisted back to the originating store (best-effort) so Claude Code and
-/// the next herdr refresh see the rotated refresh token. When no refresh is
-/// possible, falls through to `claude_oauth_usage_with`, which surfaces the
-/// familiar "access token expired" error.
+/// the next herdr refresh see the rotated refresh token. When the access token
+/// has expired and no usable refresh token is present, or the token endpoint
+/// rejects the grant with OAuth `invalid_grant`, returns `SignedOut`.
 fn claude_usage_with_refresh(
     oauth: &Value,
     store: &ClaudeCredentialStore,
@@ -1107,12 +1367,26 @@ fn claude_usage_with_refresh(
 ) -> Result<Vec<CapacityLimit>> {
     let now = Utc::now();
     let access_expired = parse_time(oauth.get("expiresAt")).is_some_and(|expires| expires <= now);
-    let refreshable = oauth.get("refreshToken").and_then(Value::as_str).is_some()
+    let refreshable = oauth
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .is_some_and(|token| !token.trim().is_empty())
         && parse_time(oauth.get("refreshTokenExpiresAt"))
             .map(|expires| expires > now)
             .unwrap_or(true);
-    let oauth = if access_expired && refreshable {
-        let refreshed = refresh(oauth)?;
+    if access_expired && !refreshable {
+        return Err(signed_out("run Claude Code to sign in again"));
+    }
+    let oauth = if access_expired {
+        // `invalid_grant` on a 400/401 OAuth token-endpoint response is
+        // conclusive, unlike a network or 5xx server failure.
+        let refreshed = refresh(oauth).map_err(|error| {
+            if is_oauth_invalid_grant(&error) {
+                signed_out("run Claude Code to sign in again")
+            } else {
+                error
+            }
+        })?;
         if let Err(error) = store.save(&refreshed) {
             // A persist failure must not void a successful refresh used for
             // this collection; log via stderr so it is visible without failing.
@@ -1306,7 +1580,17 @@ impl Drop for AppServer {
     }
 }
 
-fn collect_codex_app_server(home: &Path) -> Result<(Value, Value)> {
+#[derive(Debug)]
+enum CodexAppServerResponse {
+    SignedOut,
+    Active {
+        #[cfg_attr(not(test), allow(dead_code))]
+        account: Value,
+        rate_limits: Value,
+    },
+}
+
+fn collect_codex_app_server(home: &Path) -> Result<CodexAppServerResponse> {
     let mut server = AppServer::spawn(home)?;
     server.send(serde_json::json!({
         "id": 1,
@@ -1330,21 +1614,30 @@ fn collect_codex_app_server(home: &Path) -> Result<(Value, Value)> {
     collect_app_server_responses(|| server.receive_until(deadline))
 }
 
-fn collect_app_server_responses(mut next: impl FnMut() -> Result<Value>) -> Result<(Value, Value)> {
-    let mut account = None;
-    let mut limits = None;
+fn collect_app_server_responses(
+    mut next: impl FnMut() -> Result<Value>,
+) -> Result<CodexAppServerResponse> {
+    let mut account: Option<Value> = None;
+    let mut limits: Option<Result<Value>> = None;
     while account.is_none() || limits.is_none() {
         let message = next()?;
         match message.get("id").and_then(Value::as_i64) {
-            Some(2) => account = Some(app_server_result(message)?),
-            Some(3) => limits = Some(app_server_result(message)?),
+            Some(2) => {
+                let result = app_server_result(message)?;
+                match result.get("account") {
+                    Some(Value::Null) => return Ok(CodexAppServerResponse::SignedOut),
+                    None => return Err(anyhow!("Codex account response omitted account")),
+                    Some(_) => account = Some(result),
+                }
+            }
+            Some(3) => limits = Some(app_server_result(message)),
             _ => {}
         }
     }
-    Ok((
-        account.expect("account response collected"),
-        limits.expect("rate-limit response collected"),
-    ))
+    Ok(CodexAppServerResponse::Active {
+        account: account.expect("account response collected"),
+        rate_limits: limits.expect("rate-limit response collected")?,
+    })
 }
 
 fn app_server_result(message: Value) -> Result<Value> {
@@ -1365,10 +1658,17 @@ fn collect_openai(spec: &AccountSpec) -> Result<Vec<CapacityLimit>> {
         .codex_home
         .clone()
         .ok_or_else(|| anyhow!("codexHome is required for a ChatGPT account"))?;
-    let (account, response) = collect_codex_app_server(&home)?;
-    if account.get("account").is_none_or(Value::is_null) {
-        return Err(anyhow!("Codex is not authenticated in {}", home.display()));
-    }
+    collect_openai_with(&home, || collect_codex_app_server(&home))
+}
+
+fn collect_openai_with(
+    home: &Path,
+    collect: impl FnOnce() -> Result<CodexAppServerResponse>,
+) -> Result<Vec<CapacityLimit>> {
+    let response = match collect()? {
+        CodexAppServerResponse::SignedOut => return Err(signed_out(codex_login_hint(home))),
+        CodexAppServerResponse::Active { rate_limits, .. } => rate_limits,
+    };
     let limits = response
         .get("rateLimits")
         .ok_or_else(|| anyhow!("Codex rate-limit response omitted rateLimits"))?;
@@ -2272,97 +2572,45 @@ fn antigravity_window_label(bucket: &Value) -> String {
     }
 }
 
-fn antigravity_model_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        "quota".into()
+fn antigravity_model_pool(label: &str) -> String {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("gemini") && lower.contains("pro") {
+        "Gemini Pro".into()
+    } else if lower.contains("gemini") && lower.contains("flash") {
+        "Gem Flash".into()
+    } else if lower.contains("gemini") {
+        "Gemini".into()
+    } else if lower.contains("claude")
+        || lower.contains("gpt")
+        || lower.contains("opus")
+        || lower.contains("sonnet")
+        || lower.contains("haiku")
+    {
+        "Claude/GPT".into()
     } else {
-        trimmed.into()
-    }
-}
-
-struct AntigravityModelEntry {
-    name: String,
-    is_gemini: bool,
-    percent: Option<f64>,
-    reset: Option<DateTime<Utc>>,
-}
-
-struct AntigravityModelLimit {
-    limit: CapacityLimit,
-    is_gemini: bool,
-}
-
-struct AntigravityModelQuota {
-    limits: Vec<AntigravityModelLimit>,
-    credential_label: String,
-    capacity_scope: String,
-}
-
-impl AntigravityModelQuota {
-    fn into_collected(self) -> CollectedCapacity {
-        CollectedCapacity {
-            limits: self.limits.into_iter().map(|entry| entry.limit).collect(),
-            credential_label: self.credential_label,
-            capacity_scope: self.capacity_scope,
-            warning: String::new(),
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            "quota".into()
+        } else {
+            truncate_text(trimmed, 12)
         }
     }
 }
 
-fn antigravity_entry_model_id(entry: &Value) -> &str {
-    [
-        entry.get("modelId"),
-        entry.get("model_id"),
-        entry.pointer("/modelOrAlias/model"),
-        entry.pointer("/modelOrAlias/alias"),
-        entry.get("alias"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(Value::as_str)
-    .map(str::trim)
-    .find(|value| !value.is_empty() && !value.to_ascii_uppercase().starts_with("MODEL_PLACEHOLDER"))
-    .or_else(|| {
-        [
-            entry.get("label"),
-            entry.get("displayName"),
-            entry.get("display_name"),
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .find(|value| !value.is_empty())
-    })
-    .unwrap_or_default()
+fn is_antigravity_gemini_pool(name: &str) -> bool {
+    matches!(name, "Gemini Pro" | "Gem Flash" | "Gemini")
 }
 
-fn antigravity_entry_is_gemini(entry: &Value) -> bool {
-    [
-        entry.get("modelId"),
-        entry.get("model_id"),
-        entry.pointer("/modelOrAlias/model"),
-        entry.pointer("/modelOrAlias/alias"),
-        entry.get("alias"),
-        entry.get("label"),
-        entry.get("displayName"),
-        entry.get("display_name"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(Value::as_str)
-    .any(|value| value.to_ascii_lowercase().contains("gemini"))
-}
-
-fn antigravity_sort_key(name: &str, is_gemini: bool) -> (u8, u8, String) {
+fn antigravity_sort_key(name: &str) -> (u8, u8, String) {
     let lower = name.to_ascii_lowercase();
-    let group_rank = if is_gemini || lower.contains("gemini") {
+    let family_rank = if lower.contains("gemini pro") || lower.contains("gemini") {
         0
-    } else if lower.contains("cl/gpt") || lower.contains("claude") || lower.contains("gpt") {
+    } else if lower.contains("gem flash") {
         1
-    } else {
+    } else if lower.contains("cl/gpt") || lower.contains("claude") || lower.contains("gpt") {
         2
+    } else {
+        3
     };
     let window_rank = if lower.starts_with("5h") {
         0
@@ -2373,12 +2621,12 @@ fn antigravity_sort_key(name: &str, is_gemini: bool) -> (u8, u8, String) {
     } else {
         3
     };
-    (group_rank, window_rank, lower)
+    (family_rank, window_rank, lower)
 }
 
 /// Parses non-Gemini quota groups from `RetrieveUserQuotaSummary`. Gemini
 /// groups in the summary are ignored so Gemini capacity always comes directly
-/// from the per-model quota endpoints using Google's reported model IDs.
+/// from the per-model quota endpoints as Google reports each pool.
 fn parse_antigravity_quota_summary(data: &Value) -> Result<CollectedCapacity> {
     let root = data.get("response").unwrap_or(data);
     let mut limits = Vec::new();
@@ -2481,7 +2729,7 @@ fn parse_antigravity_quota_summary(data: &Value) -> Result<CollectedCapacity> {
         ));
     }
     limits.sort_by(|left, right| {
-        antigravity_sort_key(&left.name, false).cmp(&antigravity_sort_key(&right.name, false))
+        antigravity_sort_key(&left.name).cmp(&antigravity_sort_key(&right.name))
     });
     let plan_label = root
         .get("planName")
@@ -2498,76 +2746,72 @@ fn parse_antigravity_quota_summary(data: &Value) -> Result<CollectedCapacity> {
     })
 }
 
-fn antigravity_model_limits(
-    entries: Vec<AntigravityModelEntry>,
+fn aggregate_antigravity_pool_limits(
+    entries: Vec<(String, Option<f64>, Option<DateTime<Utc>>)>,
     plan_label: String,
     scope: &str,
-) -> Result<AntigravityModelQuota> {
-    let mut models: HashMap<String, AntigravityModelEntry> = HashMap::new();
-    for entry in entries {
-        models
-            .entry(entry.name.clone())
-            .and_modify(|existing| {
-                existing.is_gemini |= entry.is_gemini;
-                match (existing.percent, entry.percent) {
+) -> Result<CollectedCapacity> {
+    let mut pools: HashMap<String, (Option<f64>, Option<DateTime<Utc>>)> = HashMap::new();
+    for (pool, percent, reset) in entries {
+        pools
+            .entry(pool)
+            .and_modify(
+                |(existing_percent, existing_reset)| match (*existing_percent, percent) {
                     (Some(cur), Some(new)) if new < cur => {
-                        existing.percent = Some(new);
-                        existing.reset = entry.reset.or(existing.reset);
+                        *existing_percent = Some(new);
+                        *existing_reset = reset.or(*existing_reset);
                     }
                     (Some(cur), Some(new)) if (new - cur).abs() < f64::EPSILON => {
-                        existing.reset = match (existing.reset, entry.reset) {
+                        *existing_reset = match (*existing_reset, reset) {
                             (Some(a), Some(b)) => Some(a.min(b)),
                             (a, b) => a.or(b),
                         };
                     }
                     (None, Some(new)) => {
-                        existing.percent = Some(new);
-                        existing.reset = entry.reset.or(existing.reset);
+                        *existing_percent = Some(new);
+                        *existing_reset = reset.or(*existing_reset);
                     }
                     _ => {}
-                }
-            })
-            .or_insert(entry);
+                },
+            )
+            .or_insert((percent, reset));
     }
-    if models.is_empty() {
+    if pools.is_empty() {
         return Err(anyhow!("Antigravity returned no model quota data"));
     }
-    let mut limits: Vec<AntigravityModelLimit> = models
-        .into_values()
-        .map(|entry| AntigravityModelLimit {
-            limit: CapacityLimit {
-                name: entry.name,
-                kind: "quota".into(),
-                unit: "percent".into(),
-                remaining: None,
-                total: None,
-                remaining_percent: entry.percent,
-                resets_at: entry.reset,
-                status: if entry.percent.is_some() {
-                    LimitStatus::Ok
-                } else {
-                    LimitStatus::Unknown
-                },
-                detail: String::new(),
+    let mut limits: Vec<CapacityLimit> = pools
+        .into_iter()
+        .map(|(name, (remaining_percent, resets_at))| CapacityLimit {
+            name,
+            kind: "quota".into(),
+            unit: "percent".into(),
+            remaining: None,
+            total: None,
+            remaining_percent,
+            resets_at,
+            status: if remaining_percent.is_some() {
+                LimitStatus::Ok
+            } else {
+                LimitStatus::Unknown
             },
-            is_gemini: entry.is_gemini,
+            detail: String::new(),
         })
         .collect();
     limits.sort_by(|left, right| {
-        antigravity_sort_key(&left.limit.name, left.is_gemini)
-            .cmp(&antigravity_sort_key(&right.limit.name, right.is_gemini))
+        antigravity_sort_key(&left.name).cmp(&antigravity_sort_key(&right.name))
     });
-    Ok(AntigravityModelQuota {
+    Ok(CollectedCapacity {
         limits,
         credential_label: plan_label,
         capacity_scope: scope.into(),
+        warning: String::new(),
     })
 }
 
 fn parse_antigravity_model_configs(
     configs: &[Value],
     plan_label: String,
-) -> Result<AntigravityModelQuota> {
+) -> Result<CollectedCapacity> {
     let mut entries = Vec::new();
     for config in configs {
         let Some(quota_info) = config
@@ -2577,8 +2821,16 @@ fn parse_antigravity_model_configs(
         else {
             continue;
         };
-        let model_id = antigravity_entry_model_id(config);
-        let is_gemini = antigravity_entry_is_gemini(config);
+        let label = config
+            .get("label")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                config
+                    .pointer("/modelOrAlias/model")
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| config.get("modelId").and_then(Value::as_str))
+            .unwrap_or_default();
         let fraction = quota_info
             .get("remainingFraction")
             .or_else(|| quota_info.get("remaining_fraction"))
@@ -2589,47 +2841,34 @@ fn parse_antigravity_model_configs(
                 .get("resetTime")
                 .or_else(|| quota_info.get("reset_time")),
         );
-        entries.push(AntigravityModelEntry {
-            name: antigravity_model_name(model_id),
-            is_gemini,
-            percent,
-            reset,
-        });
+        entries.push((antigravity_model_pool(label), percent, reset));
     }
-    antigravity_model_limits(entries, plan_label, "model_quota")
+    aggregate_antigravity_pool_limits(entries, plan_label, "model_quota")
 }
 
 /// Non-Gemini quota windows come from `RetrieveUserQuotaSummary`, while Gemini
 /// rows come solely from per-model quota (`retrieveUserQuota` / `GetUserStatus`
-/// / `GetCommandModelConfigs`), one row per reported Gemini model.
+/// / `GetCommandModelConfigs`), one row per pool as Google reports it.
 fn combine_antigravity_summary_and_gemini(
     mut summary: CollectedCapacity,
-    models: AntigravityModelQuota,
+    models: CollectedCapacity,
 ) -> CollectedCapacity {
-    let mut combined: Vec<(CapacityLimit, bool)> = summary
-        .limits
-        .into_iter()
-        .map(|limit| (limit, false))
-        .collect();
-    combined.extend(
+    summary.limits.extend(
         models
             .limits
             .into_iter()
-            .filter(|entry| entry.is_gemini)
-            .map(|entry| (entry.limit, true)),
+            .filter(|limit| is_antigravity_gemini_pool(&limit.name)),
     );
-    combined.sort_by(|left, right| {
-        antigravity_sort_key(&left.0.name, left.1)
-            .cmp(&antigravity_sort_key(&right.0.name, right.1))
+    summary.limits.sort_by(|left, right| {
+        antigravity_sort_key(&left.name).cmp(&antigravity_sort_key(&right.name))
     });
-    summary.limits = combined.into_iter().map(|(limit, _)| limit).collect();
     if summary.credential_label.is_empty() {
         summary.credential_label = models.credential_label;
     }
     summary
 }
 
-fn parse_antigravity_user_status(data: &Value) -> Result<AntigravityModelQuota> {
+fn parse_antigravity_user_status(data: &Value) -> Result<CollectedCapacity> {
     let status = data
         .get("userStatus")
         .or_else(|| data.get("user_status"))
@@ -2652,29 +2891,27 @@ fn parse_antigravity_user_status(data: &Value) -> Result<AntigravityModelQuota> 
 fn parse_antigravity_cloudcode_quota(
     data: &Value,
     tier_label: String,
-) -> Result<AntigravityModelQuota> {
+) -> Result<CollectedCapacity> {
     let buckets = data
         .get("buckets")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("Google Cloud Code quota response omitted buckets"))?;
     let mut entries = Vec::new();
     for bucket in buckets {
-        let model_id = antigravity_entry_model_id(bucket);
-        let is_gemini = antigravity_entry_is_gemini(bucket);
+        let model_id = bucket
+            .get("modelId")
+            .or_else(|| bucket.get("model_id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let fraction = bucket
             .get("remainingFraction")
             .or_else(|| bucket.get("remaining_fraction"))
             .and_then(Value::as_f64);
         let percent = antigravity_fraction_to_percent(fraction)?;
         let reset = parse_time(bucket.get("resetTime").or_else(|| bucket.get("reset_time")));
-        entries.push(AntigravityModelEntry {
-            name: antigravity_model_name(model_id),
-            is_gemini,
-            percent,
-            reset,
-        });
+        entries.push((antigravity_model_pool(model_id), percent, reset));
     }
-    antigravity_model_limits(entries, tier_label, "subscription_quota")
+    aggregate_antigravity_pool_limits(entries, tier_label, "subscription_quota")
 }
 
 fn antigravity_local_headers(csrf_token: Option<&str>) -> Result<HeaderMap> {
@@ -2741,7 +2978,7 @@ fn collect_antigravity_from_endpoint_with(
             true,
         )),
         (Some(summary), Err(_)) => Ok((summary, true)),
-        (None, Ok(models)) => Ok((models.into_collected(), false)),
+        (None, Ok(models)) => Ok((models, false)),
         (None, Err(error)) => Err(error),
     }
 }
@@ -3389,7 +3626,7 @@ fn collect_antigravity_cloudcode_with(
             }
             Ok(summary)
         }
-        (None, Ok(models)) => Ok(models.into_collected()),
+        (None, Ok(models)) => Ok(models),
         (None, Err(error)) => Err(summary_error.unwrap_or(error)),
     }
 }
@@ -3980,9 +4217,11 @@ fn collector_fingerprint(spec: &AccountSpec) -> String {
     hex_lower(&Sha256::digest(material.as_bytes()))
 }
 
-fn read_cached(spec: &AccountSpec) -> Option<CapacityAccount> {
-    let account: CapacityAccount = serde_json::from_value(read_json(cache_path(spec))?).ok()?;
-    (account.collector_fingerprint == collector_fingerprint(spec)).then_some(account)
+fn read_cached_from(spec: &AccountSpec, path: &Path) -> Option<CapacityAccount> {
+    let account: CapacityAccount = serde_json::from_value(read_json(path)?).ok()?;
+    (account.collector_fingerprint == collector_fingerprint(spec)
+        && !predates_sign_out(path, account.fetched_at))
+    .then_some(account)
 }
 
 const MAX_STALE_CACHE_AGE: Duration = Duration::hours(24);
@@ -4003,22 +4242,132 @@ fn stale_age_label(fetched_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
-fn collect_account(spec: &AccountSpec, refresh_seconds: i64, force: bool) -> CapacityAccount {
-    let cached = read_cached(spec).map(|mut account| {
-        account.provider.clone_from(&spec.provider);
-        account.account_id.clone_from(&spec.account_id);
-        account.label.clone_from(&spec.label);
-        account.auth_type.clone_from(&spec.auth_type);
-        account
-    });
-    if !force
-        && cached.as_ref().is_some_and(|account| {
-            (Utc::now() - account.fetched_at).num_seconds() < refresh_seconds
-        })
-    {
-        return cached.unwrap();
+/// Drop the cached quota of a signed-out account. A directory that refuses the
+/// unlink can still let the file be emptied in place.
+fn invalidate_cache(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => fs::write(path, []),
+        _ => Ok(()),
     }
-    match collect_limits(spec) {
+}
+
+/// Prefix of the sign-out marker files that sit beside a cache entry.
+fn marker_prefix(path: &Path) -> String {
+    format!(
+        "{}.signed-out.",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("cache")
+    )
+}
+
+/// Every sign-out marker beside the cache entry, with its time. The time is
+/// part of the file name, so a marker whose content was never written still
+/// counts. Names that do not parse as markers are skipped. `None` only when the
+/// directory cannot be listed; a missing directory has no markers.
+fn sign_out_markers(path: &Path) -> Option<Vec<(PathBuf, DateTime<Utc>)>> {
+    let prefix = marker_prefix(path);
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut markers = Vec::new();
+    for entry in entries {
+        // A listing that fails partway may have hidden the newest marker.
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let nanos = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|nanos| nanos.parse::<i64>().ok());
+        if let Some(nanos) = nanos {
+            markers.push((entry.path(), DateTime::from_timestamp_nanos(nanos)));
+        }
+    }
+    Some(markers)
+}
+
+/// Record that an account was found signed out. Every sign-out creates a marker
+/// file of its own and never replaces another, so a delayed write cannot move
+/// the sign-out time backwards. Markers older than this one are dropped. The time is the file name; the
+/// file stays empty.
+fn mark_signed_out(path: &Path) -> io::Result<()> {
+    mark_signed_out_at(path, Utc::now())
+}
+
+fn mark_signed_out_at(path: &Path, at: DateTime<Utc>) -> io::Result<()> {
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let marker = path.with_file_name(format!(
+        "{}{:020}-{}-{}",
+        marker_prefix(path),
+        at.timestamp_nanos_opt().unwrap_or(0),
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)?;
+    for (older, marked_at) in sign_out_markers(path).unwrap_or_default() {
+        if marked_at < at {
+            let _ = fs::remove_file(older);
+        }
+    }
+    Ok(())
+}
+
+/// Whether a collection that started at `started` is older than the account's
+/// latest sign-out, so its quota must not be cached or reused. Markers that
+/// cannot be read count as a sign-out the collection may predate.
+fn predates_sign_out(path: &Path, started: DateTime<Utc>) -> bool {
+    let Some(markers) = sign_out_markers(path) else {
+        return true;
+    };
+    markers
+        .into_iter()
+        .map(|(_, at)| at)
+        .max()
+        .is_some_and(|signed_out_at| started <= signed_out_at)
+}
+
+fn collect_account(spec: &AccountSpec, refresh_seconds: i64, force: bool) -> CapacityAccount {
+    let path = cache_path(spec);
+    collect_account_with(spec, &path, refresh_seconds, force, collect_limits)
+}
+
+fn collect_account_with(
+    spec: &AccountSpec,
+    path: &Path,
+    refresh_seconds: i64,
+    force: bool,
+    collect: impl FnOnce(&AccountSpec) -> Result<CollectedCapacity>,
+) -> CapacityAccount {
+    let read = || {
+        read_cached_from(spec, path).map(|mut account| {
+            account.provider.clone_from(&spec.provider);
+            account.account_id.clone_from(&spec.account_id);
+            account.label.clone_from(&spec.label);
+            account.auth_type.clone_from(&spec.auth_type);
+            account
+        })
+    };
+    let is_fresh = |account: &CapacityAccount| {
+        !force && (Utc::now() - account.fetched_at).num_seconds() < refresh_seconds
+    };
+    if let Some(fresh) = read().filter(is_fresh) {
+        return fresh;
+    }
+    let started = Utc::now();
+    match collect(spec) {
         Ok(collected) => {
             let account = CapacityAccount {
                 provider: spec.provider.clone(),
@@ -4028,22 +4377,43 @@ fn collect_account(spec: &AccountSpec, refresh_seconds: i64, force: bool) -> Cap
                 credential_label: collected.credential_label,
                 capacity_scope: collected.capacity_scope,
                 limits: collected.limits,
-                fetched_at: Utc::now(),
+                fetched_at: started,
                 error: String::new(),
                 warning: collected.warning,
                 collector_fingerprint: collector_fingerprint(spec),
             };
-            if let Some(parent) = cache_path(spec).parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let path = cache_path(spec);
-            let temporary = path.with_extension("json.tmp");
-            if fs::write(&temporary, serde_json::to_vec(&account).unwrap_or_default()).is_ok() {
-                let _ = fs::rename(temporary, path);
+            if !predates_sign_out(path, started) {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let temporary = path.with_extension("json.tmp");
+                if fs::write(&temporary, serde_json::to_vec(&account).unwrap_or_default()).is_ok() {
+                    let _ = fs::rename(temporary, path);
+                }
             }
             account
         }
-        Err(error) => account_for_collection_error(spec, cached, error),
+        Err(error) => {
+            // An unrecorded sign-out lets an older quota reappear later.
+            let (marker_error, cache_error) = if error.is::<SignedOut>() {
+                (mark_signed_out(path).err(), invalidate_cache(path).err())
+            } else {
+                (None, None)
+            };
+            // Read after collecting, so a sign-out seen meanwhile applies.
+            let mut account = account_for_collection_error(spec, read(), error);
+            account.warning = match (marker_error, cache_error) {
+                (Some(marker), Some(cache)) => format!(
+                    "sign-out could not be recorded ({marker}); an older quota may reappear; failed to clear cached quota: {cache}"
+                ),
+                (Some(marker), None) => format!(
+                    "sign-out could not be recorded ({marker}); an older quota may reappear"
+                ),
+                (None, Some(cache)) => format!("failed to clear cached quota: {cache}"),
+                (None, None) => account.warning,
+            };
+            account
+        }
     }
 }
 
@@ -4059,6 +4429,13 @@ fn account_for_collection_error(
     cached: Option<CapacityAccount>,
     error: anyhow::Error,
 ) -> CapacityAccount {
+    if let Some(signed_out) = error.downcast_ref::<SignedOut>() {
+        let mut account = unavailable_account(spec, signed_out.hint.clone());
+        account.limits[0].status = LimitStatus::SignedOut;
+        account.error.clear();
+        account.collector_fingerprint = collector_fingerprint(spec);
+        return account;
+    }
     let usable_cache = if is_amp_signed_out_error(spec, &error) {
         None
     } else {
@@ -4233,6 +4610,7 @@ fn limit_summary(limit: &CapacityLimit) -> String {
     }
     match limit.status {
         LimitStatus::Unavailable => "unavailable ⚠".into(),
+        LimitStatus::SignedOut => "signed out".into(),
         LimitStatus::Unknown => "unknown".into(),
         _ if limit.unit == "usd" && limit.remaining.is_some() => {
             format!("${:.2}", limit.remaining.unwrap())
@@ -4274,57 +4652,7 @@ fn pad_text(text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(padding))
 }
 
-const DEFAULT_LIMIT_LABEL_WIDTH: usize = 12;
-
-fn is_bar_quota_limit(limit: &CapacityLimit) -> bool {
-    !matches!(
-        limit.status,
-        LimitStatus::Unknown | LimitStatus::Unavailable
-    ) && limit.kind != "unlimited"
-        && !(limit.unit == "usd" && limit.remaining.is_some())
-        && limit.remaining_percent.is_some()
-}
-
-fn antigravity_label_width(limits: &[CapacityLimit], inner_width: usize) -> usize {
-    let bar_limits = limits.iter().filter(|limit| is_bar_quota_limit(limit));
-    let longest_name = bar_limits
-        .clone()
-        .map(|limit| UnicodeWidthStr::width(limit.name.as_str()))
-        .max()
-        .unwrap_or(DEFAULT_LIMIT_LABEL_WIDTH);
-    let desired = longest_name.max(DEFAULT_LIMIT_LABEL_WIDTH);
-    let max_overhead = bar_limits
-        .map(|limit| {
-            let stale = if limit.status == LimitStatus::Stale {
-                2
-            } else {
-                0
-            };
-            let reset = format_reset(limit.resets_at);
-            let reset_width = if reset.is_empty() {
-                0
-            } else {
-                UnicodeWidthStr::width(reset.as_str()) + 4
-            };
-            10 + stale + reset_width
-        })
-        .max()
-        .unwrap_or(10);
-    let available = inner_width.saturating_sub(max_overhead).max(1);
-    desired.min(available)
-}
-
 fn render_limit(limit: &CapacityLimit, config: &Config, compact: bool, width: usize) -> String {
-    render_limit_with_label_width(limit, config, compact, width, DEFAULT_LIMIT_LABEL_WIDTH)
-}
-
-fn render_limit_with_label_width(
-    limit: &CapacityLimit,
-    config: &Config,
-    compact: bool,
-    width: usize,
-    label_width: usize,
-) -> String {
     let stale = if limit.status == LimitStatus::Stale {
         " ~"
     } else {
@@ -4337,7 +4665,7 @@ fn render_limit_with_label_width(
     }
     if matches!(
         limit.status,
-        LimitStatus::Unknown | LimitStatus::Unavailable
+        LimitStatus::Unknown | LimitStatus::Unavailable | LimitStatus::SignedOut
     ) {
         let summary = limit_summary(limit);
         let name_width = width.saturating_sub(summary.chars().count() + 1).max(1);
@@ -4364,16 +4692,11 @@ fn render_limit_with_label_width(
     } else {
         format!("  ↻ {reset}")
     };
-    let reset_width = UnicodeWidthStr::width(reset.as_str());
-    let max_label_width = width
-        .saturating_sub(1 + 4 + 5 + stale.len() + reset_width)
-        .max(1);
-    let label_width = label_width.min(max_label_width);
-    let fixed_width = label_width + 1 + 5 + stale.len() + reset_width;
+    let fixed_width = 12 + 1 + 5 + stale.len() + reset.chars().count();
     let bar_width = width.saturating_sub(fixed_width).max(4);
     format!(
         "{} {} {:>3}%{stale}{reset}",
-        pad_text(&limit.name, label_width),
+        pad_text(&limit.name, 12),
         render_bar(
             percent,
             bar_width,
@@ -4631,10 +4954,12 @@ fn render_agents(config: &Config, accounts: &[CapacityAccount], width: usize) ->
             width,
         ));
         if let Some(limit) = account.limits.first() {
-            lines.push(truncate_text(
-                &format!("  {} remaining", limit_summary(limit)),
-                width,
-            ));
+            let summary = if limit.status == LimitStatus::SignedOut {
+                limit_summary(limit)
+            } else {
+                format!("{} remaining", limit_summary(limit))
+            };
+            lines.push(truncate_text(&format!("  {summary}"), width));
         }
     }
     if !lines.is_empty() {
@@ -4643,10 +4968,61 @@ fn render_agents(config: &Config, accounts: &[CapacityAccount], width: usize) ->
     lines
 }
 
+/// The sign-in hint of a signed-out account, which renders as one dimmed line.
+fn signed_out_hint(account: &CapacityAccount) -> Option<&str> {
+    match account.limits.as_slice() {
+        [limit] if limit.status == LimitStatus::SignedOut => Some(&limit.detail),
+        _ => None,
+    }
+}
+
+/// Format a signed-out account as one dimmed line that fits within `width`:
+/// include the sign-in hint whenever the full line fits (regardless of compact
+/// mode), and otherwise preserve the `signed out` status in narrow panes by
+/// truncating the label before the status.
+fn render_signed_out_line(label: &str, hint: &str, width: usize) -> String {
+    let status = "signed out";
+    let text = if !hint.is_empty() {
+        let with_hint = format!("{label} · {status} · {hint}");
+        if UnicodeWidthStr::width(with_hint.as_str()) <= width {
+            with_hint
+        } else {
+            format_signed_out_without_hint(label, status, width)
+        }
+    } else {
+        format_signed_out_without_hint(label, status, width)
+    };
+    format!("\x1b[2m{text}\x1b[0m")
+}
+
+fn format_signed_out_without_hint(label: &str, status: &str, width: usize) -> String {
+    let with_sep = format!("{label} · {status}");
+    if UnicodeWidthStr::width(with_sep.as_str()) <= width {
+        return with_sep;
+    }
+    let sep_suffix = format!(" · {status}");
+    let sep_suffix_width = UnicodeWidthStr::width(sep_suffix.as_str());
+    if width >= sep_suffix_width + 2 {
+        let label_width = width - sep_suffix_width;
+        return format!("{}{sep_suffix}", truncate_text(label, label_width));
+    }
+    let space_suffix = format!(" {status}");
+    let space_suffix_width = UnicodeWidthStr::width(space_suffix.as_str());
+    if width >= space_suffix_width + 2 {
+        let label_width = width - space_suffix_width;
+        return format!("{}{space_suffix}", truncate_text(label, label_width));
+    }
+    truncate_text(status, width)
+}
+
 fn render(config: &Config, accounts: &[CapacityAccount], compact: bool, width: usize) -> String {
     if width < 20 {
         let mut lines = vec![truncate_text("Capacity", width)];
         for account in accounts {
+            if let Some(hint) = signed_out_hint(account) {
+                lines.push(render_signed_out_line(&account.label, hint, width));
+                continue;
+            }
             let summary = account
                 .limits
                 .first()
@@ -4699,6 +5075,17 @@ fn render(config: &Config, accounts: &[CapacityAccount], compact: bool, width: u
             "─".repeat(width.saturating_sub(1).max(8))
         ));
         for account in group {
+            if let Some(hint) = signed_out_hint(account) {
+                lines.push(render_signed_out_line(&account.label, hint, width));
+                if !compact && !account.warning.is_empty() {
+                    lines.push(format!(
+                        "  \x1b[33m{}\x1b[0m",
+                        truncate_text(&account.warning, width.saturating_sub(2))
+                    ));
+                }
+                lines.push(String::new());
+                continue;
+            }
             let stale_age = if account
                 .limits
                 .iter()
@@ -4720,27 +5107,15 @@ fn render(config: &Config, accounts: &[CapacityAccount], compact: bool, width: u
             if account.provider == "amp" {
                 lines.extend(render_amp_limits(&account.limits, config, compact, width));
             } else {
-                let inner_width = width.saturating_sub(2);
-                let limit_label_width = if account.provider == "antigravity" {
-                    antigravity_label_width(&account.limits, inner_width)
-                } else {
-                    DEFAULT_LIMIT_LABEL_WIDTH
-                };
                 for limit in &account.limits {
                     lines.push(format!(
                         "  {}",
-                        render_limit_with_label_width(
-                            limit,
-                            config,
-                            compact,
-                            inner_width,
-                            limit_label_width,
-                        )
+                        render_limit(limit, config, compact, width.saturating_sub(2))
                     ));
                     if !compact && !limit.detail.is_empty() {
                         lines.push(format!(
                             "  \x1b[2m{}\x1b[0m",
-                            truncate_text(&limit.detail, inner_width)
+                            truncate_text(&limit.detail, width.saturating_sub(2))
                         ));
                     }
                 }
@@ -5826,11 +6201,30 @@ mod tests {
             "expiresAt": (Utc::now() + Duration::hours(1)).to_rfc3339()
         });
 
-        let (selected, from_keychain) =
-            preferred_current_claude_oauth(Some(expired_file), Some(fresh_keychain))
-                .expect("the current Keychain token should be selected");
-        assert!(from_keychain);
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-claude-current-keychain-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".credentials.json"),
+            json!({"claudeAiOauth": expired_file}).to_string(),
+        )
+        .unwrap();
+
+        let credentials = claude_credentials_with(&dir, true, true, |_| {
+            Ok(Some(
+                json!({"claudeAiOauth": fresh_keychain})
+                    .to_string()
+                    .into_bytes(),
+            ))
+        })
+        .unwrap();
+        let (selected, store) = &credentials.candidates[0];
+        assert!(matches!(store, ClaudeCredentialStore::Keychain { .. }));
         assert_eq!(selected["accessToken"], "fresh-keychain-token");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5914,9 +6308,8 @@ mod tests {
 
     #[test]
     fn claude_usage_keeps_expired_error_without_refresh_token() {
-        // No refresh token available: herdr cannot refresh, so it falls
-        // through to the familiar "access token expired" error without ever
-        // calling refresh or usage.
+        // No refresh token available: herdr cannot refresh, so the login is
+        // conclusively gone (signed out) without ever calling refresh or usage.
         let expired = json!({
             "accessToken": "token",
             "expiresAt": (Utc::now() - Duration::hours(1)).to_rfc3339(),
@@ -5928,9 +6321,612 @@ mod tests {
             |_url, _headers| unreachable!("usage must not be called"),
             |_| unreachable!("refresh must not be called"),
         )
-        .unwrap_err()
+        .unwrap_err();
+        assert!(error.is::<SignedOut>());
+    }
+
+    #[test]
+    fn claude_usage_treats_blank_refresh_token_as_absent_without_calling_refresh() {
+        for blank in ["", "   "] {
+            let expired = json!({
+                "accessToken": "token",
+                "refreshToken": blank,
+                "expiresAt": (Utc::now() - Duration::hours(1)).to_rfc3339(),
+            });
+            let error = claude_usage_with_refresh(
+                &expired,
+                &ClaudeCredentialStore::None,
+                |_url, _headers| unreachable!("usage must not be called"),
+                |_| unreachable!("refresh must not be called for blank refreshToken"),
+            )
+            .unwrap_err();
+            assert!(error.is::<SignedOut>());
+        }
+    }
+
+    #[test]
+    fn claude_refresh_rejected_with_invalid_grant_is_signed_out() {
+        let expired = json!({
+            "accessToken": "token",
+            "refreshToken": "revoked-secret",
+            "expiresAt": (Utc::now() - Duration::hours(1)).to_rfc3339(),
+        });
+        let run = |status: u16, body: String| {
+            claude_usage_with_refresh(
+                &expired,
+                &ClaudeCredentialStore::None,
+                |_url, _headers| unreachable!("usage must not be called"),
+                move |oauth| {
+                    refresh_claude_oauth_with(oauth, |_url, _body, _headers| {
+                        Err(http_status_error(status, &body))
+                    })
+                },
+            )
+            .unwrap_err()
+        };
+
+        // 400 with parsed OAuth error == "invalid_grant" is conclusively signed out.
+        let revoked = run(400, r#"{"error":"invalid_grant"}"#.into());
+        assert!(revoked.is::<SignedOut>());
+
+        // A long error_description (>300 chars) before `"error":"invalid_grant"`
+        // must still be classified before diagnostic truncation.
+        let long_desc = "x".repeat(400);
+        let long_revoked = run(
+            400,
+            format!(r#"{{"error_description":"{long_desc}","error":"invalid_grant"}}"#),
+        );
+        assert!(long_revoked.is::<SignedOut>());
+
+        // A 5xx outage whose body contains the literal "invalid_grant" is NOT
+        // proof that the login is gone.
+        let outage_json = run(503, r#"{"error":"invalid_grant"}"#.into());
+        assert!(!outage_json.is::<SignedOut>());
+        let outage_text = run(
+            503,
+            "upstream unavailable: invalid_grant for revoked-secret".into(),
+        );
+        assert!(!outage_text.is::<SignedOut>());
+        assert!(!format!("{outage_text:#}").contains("revoked-secret"));
+
+        // A 400 with a different OAuth error code mentioning invalid_grant in
+        // error_description is also not an invalid_grant rejection.
+        let other_400 = run(
+            400,
+            r#"{"error":"invalid_request","error_description":"not invalid_grant"}"#.into(),
+        );
+        assert!(!other_400.is::<SignedOut>());
+    }
+
+    #[test]
+    fn claude_credentials_distinguishes_missing_from_lookup_and_parse_errors() {
+        let base = std::env::temp_dir().join(format!(
+            "herdr-claude-creds-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let missing_dir = base.join("missing");
+        fs::create_dir_all(&missing_dir).unwrap();
+
+        // Missing file without Keychain -> conclusively None.
+        assert!(
+            claude_credentials_with(&missing_dir, false, false, |_| unreachable!())
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+
+        // Missing file + confirmed missing Keychain item -> conclusively None.
+        assert!(
+            claude_credentials_with(&missing_dir, true, true, |_| Ok(None))
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+
+        // Missing file + locked Keychain error -> lookup Err (not None).
+        let locked = claude_credentials_with(&missing_dir, true, true, |_| {
+            Err(anyhow!(
+                "macOS Keychain lookup failed: interaction not allowed"
+            ))
+        })
+        .err()
+        .unwrap();
+        assert!(locked.to_string().contains("Keychain lookup failed"));
+
+        // Malformed .credentials.json -> parse Err (not None), and collect_anthropic
+        // must not turn it into SignedOut.
+        let corrupt_dir = base.join("corrupt");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join(".credentials.json"), "{not-json").unwrap();
+        assert!(
+            claude_credentials_with(&corrupt_dir, false, false, |_| unreachable!())
+                .unwrap()
+                .store_error
+                .is_some()
+        );
+        let corrupt_spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "corrupt",
+            "label": "Claude (corrupt)",
+            "authType": "oauth",
+            "source": "claude-code",
+            "configDir": corrupt_dir,
+        }))
+        .unwrap();
+        assert!(!collect_anthropic(&corrupt_spec)
+            .unwrap_err()
+            .is::<SignedOut>());
+
+        // Unreadable .credentials.json (a directory where a file is expected) -> Err (not None),
+        // and collect_anthropic must not turn it into SignedOut.
+        let unreadable_dir = base.join("unreadable");
+        fs::create_dir_all(unreadable_dir.join(".credentials.json")).unwrap();
+        assert!(
+            claude_credentials_with(&unreadable_dir, false, false, |_| unreachable!())
+                .unwrap()
+                .store_error
+                .is_some()
+        );
+        let unreadable_spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "unreadable",
+            "label": "Claude (unreadable)",
+            "authType": "oauth",
+            "source": "claude-code",
+            "configDir": unreadable_dir,
+        }))
+        .unwrap();
+        assert!(!collect_anthropic(&unreadable_spec)
+            .unwrap_err()
+            .is::<SignedOut>());
+
+        // Expired file credential + optional Keychain lookup finds no item ->
+        // keep the file credential eligible for refresh.
+        let expired_dir = base.join("expired-file");
+        fs::create_dir_all(&expired_dir).unwrap();
+        fs::write(
+            expired_dir.join(".credentials.json"),
+            json!({
+                "claudeAiOauth": {
+                    "accessToken": "expired-token",
+                    "refreshToken": "usable-refresh",
+                    "expiresAt": (Utc::now() - Duration::hours(1)).to_rfc3339()
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let credentials = claude_credentials_with(&expired_dir, true, true, |_| Ok(None)).unwrap();
+        let (oauth, store) = &credentials.candidates[0];
+        assert_eq!(oauth["refreshToken"], "usable-refresh");
+        assert!(matches!(store, ClaudeCredentialStore::File(_)));
+
+        // Expired file credential + locked Keychain -> lookup Err (preserve cache).
+        assert!(claude_credentials_with(&expired_dir, true, true, |_| {
+            Err(anyhow!("macOS Keychain lookup failed: locked"))
+        })
+        .is_err());
+
+        // classify_keychain_lookup distinguishes exit 44 (not found) from other failures.
+        assert!(
+            classify_keychain_lookup(Some(44), false, Vec::new(), b"not found")
+                .unwrap()
+                .is_none()
+        );
+        assert!(classify_keychain_lookup(Some(36), false, Vec::new(), b"locked").is_err());
+        assert_eq!(
+            classify_keychain_lookup(Some(0), true, b"secret".to_vec(), b"").unwrap(),
+            Some(b"secret".to_vec())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_tries_every_store_before_reporting_a_file_error_or_signed_out() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-claude-stores-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let oauth = |access: &str, refresh: &str, hours: i64| {
+            json!({"claudeAiOauth": {
+                "accessToken": access,
+                "refreshToken": refresh,
+                "expiresAt": (Utc::now() + Duration::hours(hours)).to_rfc3339()
+            }})
+            .to_string()
+        };
+        // Collects with the given file and Keychain contents. The grant
+        // "revoked" is rejected; any other grant yields a new access token.
+        let collect = |file: &str, keychain: Option<String>| {
+            fs::write(dir.join(".credentials.json"), file).unwrap();
+            let credentials =
+                claude_credentials_with(&dir, true, true, |_| Ok(keychain.map(String::into_bytes)))
+                    .unwrap();
+            let mut used = String::new();
+            let result = collect_claude_credentials(
+                credentials,
+                "claude /login",
+                |_, headers| {
+                    used = headers[AUTHORIZATION].to_str().unwrap().into();
+                    Ok(json!({"five_hour": {"utilization": 25.0}}))
+                },
+                |oauth| {
+                    if oauth["refreshToken"] == "revoked" {
+                        return Err(http_status_error(400, r#"{"error":"invalid_grant"}"#));
+                    }
+                    // Stop before persisting: this test never writes a store.
+                    Err(anyhow!("refreshed with {}", oauth["refreshToken"]))
+                },
+            );
+            (result, used)
+        };
+
+        // Unreadable file, current Keychain token.
+        let (result, used) = collect("{not-json", Some(oauth("kc", "", 1)));
+        assert!(result.is_ok());
+        assert_eq!(used, "Bearer kc");
+
+        // Expired file token with no grant, or a revoked one: the Keychain
+        // grant is tried.
+        for file_grant in ["", "revoked"] {
+            let (result, _) = collect(
+                &oauth("file", file_grant, -2),
+                Some(oauth("kc", "kc-grant", -1)),
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "refreshed with \"kc-grant\""
+            );
+        }
+
+        // Neither store is usable: signed out.
+        let (result, _) = collect(&oauth("file", "", -2), Some(oauth("kc", "revoked", -1)));
+        assert!(result.unwrap_err().is::<SignedOut>());
+
+        // A malformed Keychain item does not stop the file grant, and is
+        // reported only when the file cannot supply quota.
+        let (result, _) = collect(&oauth("file", "file-grant", -2), Some("{not-json".into()));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "refreshed with \"file-grant\""
+        );
+        let (result, _) = collect(&oauth("file", "revoked", -2), Some("{not-json".into()));
+        let error = result.unwrap_err();
+        assert!(!error.is::<SignedOut>());
+        assert!(error.to_string().contains("parse macOS Keychain item"));
+
+        // An unreadable file may hold the login, so it is not signed out.
+        for keychain in [None, Some(oauth("kc", "revoked", -1))] {
+            let (result, _) = collect("{not-json", keychain);
+            let error = result.unwrap_err();
+            assert!(!error.is::<SignedOut>());
+            assert!(error.to_string().contains("parse Claude credential file"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_out_cache_is_dropped_even_when_it_cannot_be_unlinked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root ignores the permissions this test relies on.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-readonly",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signed-out-readonly-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_file = dir.join("account.json");
+        let chmod = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let succeed = |_: &AccountSpec| {
+            Ok(CollectedCapacity::limits(vec![quota_limit(
+                "5h",
+                Some(28.0),
+                None,
+            )]))
+        };
+        let logged_out = |_: &AccountSpec| Err(signed_out("claude /login"));
+
+        collect_account_with(&spec, &cache_file, 180, false, succeed);
+        chmod(&dir, 0o555);
+        // The marker cannot be created, though the file can be emptied: the
+        // card says the sign-out was not recorded.
+        let forced = collect_account_with(&spec, &cache_file, 180, true, logged_out);
+        assert!(forced.warning.contains("sign-out could not be recorded"));
+        assert!(forced.warning.contains("older quota may reappear"));
+        assert!(!forced.warning.contains("failed to clear"));
+        let reopened = collect_account_with(&spec, &cache_file, 180, false, logged_out);
+        assert_eq!(reopened.limits[0].status, LimitStatus::SignedOut);
+
+        // Neither unlink nor truncate is possible: say so on the card.
+        chmod(&dir, 0o755);
+        collect_account_with(&spec, &cache_file, 180, true, succeed);
+        chmod(&cache_file, 0o444);
+        chmod(&dir, 0o555);
+        let stuck = collect_account_with(&spec, &cache_file, 180, true, logged_out);
+        assert!(stuck.warning.contains("failed to clear cached quota"));
+        assert!(stuck.warning.contains("sign-out could not be recorded"));
+        let rendered = render(&Config::default(), &[stuck], false, 120);
+        assert!(rendered.contains("sign-out could not be recorded"));
+
+        chmod(&dir, 0o755);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_out_marker_discards_older_successful_collection() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-race",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let cache_file = std::env::temp_dir().join(format!(
+            "herdr-signed-out-race-{}-{}.json",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let quota = || {
+            Ok(CollectedCapacity::limits(vec![quota_limit(
+                "5h",
+                Some(28.0),
+                None,
+            )]))
+        };
+
+        // A collection that is overtaken by a sign-out returns without waiting
+        // for it, and does not cache its result.
+        let older = collect_account_with(&spec, &cache_file, 180, true, |_| {
+            collect_account_with(&spec, &cache_file, 180, true, |_| {
+                Err(signed_out("claude /login"))
+            });
+            quota()
+        });
+        assert!(!cache_file.exists());
+
+        // One that had already passed that check and writes late is ignored,
+        // both as fresh quota and as a stale fallback.
+        fs::write(&cache_file, serde_json::to_vec(&older).unwrap()).unwrap();
+        let next = collect_account_with(&spec, &cache_file, 180, false, |_| {
+            Err(anyhow!("server unavailable"))
+        });
+        assert_eq!(next.limits[0].status, LimitStatus::Unavailable);
+
+        // Signing back in caches again.
+        collect_account_with(&spec, &cache_file, 180, true, |_| quota());
+        assert!(read_cached_from(&spec, &cache_file).is_some());
+
+        for (marker, _) in sign_out_markers(&cache_file).unwrap_or_default() {
+            let _ = fs::remove_file(marker);
+        }
+        let _ = fs::remove_file(cache_file);
+    }
+
+    #[test]
+    fn delayed_older_sign_out_marker_does_not_hide_a_newer_one() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-delayed",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signed-out-delayed-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_file = dir.join("account.json");
+        let t1 = Utc::now() - Duration::seconds(30);
+        let t2 = t1 + Duration::seconds(10);
+        let t3 = t1 + Duration::seconds(20);
+
+        mark_signed_out_at(&cache_file, t3).unwrap();
+        // The sign-out at t1 is recorded only after the one at t3.
+        mark_signed_out_at(&cache_file, t1).unwrap();
+        assert!(predates_sign_out(&cache_file, t2));
+        assert!(predates_sign_out(&cache_file, t3));
+        assert!(!predates_sign_out(&cache_file, t3 + Duration::seconds(1)));
+
+        // A collection that started at t2 is neither written nor reused.
+        let stale = CapacityAccount {
+            fetched_at: t2,
+            collector_fingerprint: collector_fingerprint(&spec),
+            ..unavailable_account(&spec, String::new())
+        };
+        fs::write(&cache_file, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(read_cached_from(&spec, &cache_file).is_none());
+        let next = collect_account_with(&spec, &cache_file, 180, false, |_| {
+            Err(anyhow!("server unavailable"))
+        });
+        assert_eq!(next.limits[0].status, LimitStatus::Unavailable);
+
+        // A newer sign-out drops the older markers only.
+        mark_signed_out_at(&cache_file, t3 + Duration::seconds(5)).unwrap();
+        assert_eq!(sign_out_markers(&cache_file).unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_sign_out_marker_counts_at_its_name_time() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-empty-marker",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signed-out-empty-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_file = dir.join("account.json");
+        let at = Utc::now() - Duration::seconds(30);
+        mark_signed_out_at(&cache_file, at).unwrap();
+        let markers = sign_out_markers(&cache_file).unwrap();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(fs::metadata(&markers[0].0).unwrap().len(), 0);
+        // A name that is not a marker is ignored.
+        fs::write(dir.join("account.json.signed-out.junk"), []).unwrap();
+        assert_eq!(sign_out_markers(&cache_file).unwrap().len(), 1);
+
+        assert!(predates_sign_out(&cache_file, at));
+        assert!(!predates_sign_out(&cache_file, at + Duration::seconds(1)));
+        collect_account_with(&spec, &cache_file, 180, true, |_| {
+            Ok(CollectedCapacity::limits(vec![quota_limit(
+                "5h",
+                Some(28.0),
+                None,
+            )]))
+        });
+        assert!(read_cached_from(&spec, &cache_file).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_sign_out_markers_reject_older_collections() {
+        use std::os::unix::fs::PermissionsExt;
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-unlistable",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signed-out-unlistable-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_file = dir.join("account.json");
+        // A missing directory means no sign-out.
+        assert!(!predates_sign_out(&cache_file, Utc::now()));
+
+        let older = CapacityAccount {
+            fetched_at: Utc::now() - Duration::seconds(10),
+            collector_fingerprint: collector_fingerprint(&spec),
+            ..unavailable_account(&spec, String::new())
+        };
+        mark_signed_out_at(&cache_file, Utc::now()).unwrap();
+        fs::write(&cache_file, serde_json::to_vec(&older).unwrap()).unwrap();
+        // Writable and searchable, but not listable.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(&dir).is_ok() {
+            // Running as a user that ignores directory modes (root).
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        assert!(sign_out_markers(&cache_file).is_none());
+        assert!(predates_sign_out(&cache_file, Utc::now()));
+        assert!(read_cached_from(&spec, &cache_file).is_none());
+        // Neither a fresh read nor the stale fallback reuses the older entry,
+        // and the collection is not written to the cache.
+        let before = fs::read(&cache_file).unwrap();
+        let fresh = collect_account_with(&spec, &cache_file, 180, false, |_| {
+            Err(anyhow!("server unavailable"))
+        });
+        assert_eq!(fresh.limits[0].status, LimitStatus::Unavailable);
+        collect_account_with(&spec, &cache_file, 180, true, |_| {
+            Ok(CollectedCapacity::limits(vec![quota_limit(
+                "5h",
+                Some(28.0),
+                None,
+            )]))
+        });
+        assert_eq!(fs::read(&cache_file).unwrap(), before);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn named_claude_secret_ref_signed_out_guides_keychain_update_and_preserves_lookup_errors() {
+        let reference = SecretRef {
+            kind: "macos-keychain".into(),
+            service: "herdr-model-capacity-claude".into(),
+            account: "personal".into(),
+        };
+        let expired_secret = json!({
+            "claudeAiOauth": {
+                "accessToken": "expired-named-token",
+                "expiresAt": (Utc::now() - Duration::hours(1)).to_rfc3339()
+            }
+        })
         .to_string();
-        assert!(error.contains("expired"));
+
+        // Expired OAuth copy with no refresh token -> signed out with login + Keychain update hint.
+        let expired_err = collect_anthropic_secret_ref_with_refresh(
+            &reference,
+            None,
+            |_| Ok(expired_secret.clone()),
+            |_url, _headers| unreachable!("usage must not be called"),
+            |_| unreachable!("refresh must not be called"),
+        )
+        .unwrap_err();
+        let expired_so = expired_err.downcast_ref::<SignedOut>().expect("signed out");
+        assert!(expired_so.hint.contains("claude /login"));
+        assert!(expired_so
+            .hint
+            .contains("herdr-model-capacity-claude/personal"));
+
+        // When configDir is also configured, include its shell-safe CLAUDE_CONFIG_DIR.
+        let with_dir = collect_anthropic_secret_ref_with_refresh(
+            &reference,
+            Some(Path::new("/tmp/Claude Work")),
+            |_| Ok(expired_secret),
+            |_url, _headers| unreachable!("usage must not be called"),
+            |_| unreachable!("refresh must not be called"),
+        )
+        .unwrap_err();
+        let with_dir_so = with_dir.downcast_ref::<SignedOut>().expect("signed out");
+        assert!(with_dir_so
+            .hint
+            .contains("CLAUDE_CONFIG_DIR='/tmp/Claude Work' claude /login"));
+        assert!(with_dir_so
+            .hint
+            .contains("herdr-model-capacity-claude/personal"));
+
+        // Confirmed missing named Keychain item -> signed out with update hint.
+        let missing_err = collect_anthropic_secret_ref_with_refresh(
+            &reference,
+            None,
+            |_| Err(anyhow::Error::new(KeychainItemNotFound)),
+            |_url, _headers| unreachable!("usage must not be called"),
+            |_| unreachable!("refresh must not be called"),
+        )
+        .unwrap_err();
+        let missing_so = missing_err.downcast_ref::<SignedOut>().expect("signed out");
+        assert!(missing_so.hint.contains("claude /login"));
+        assert!(missing_so
+            .hint
+            .contains("herdr-model-capacity-claude/personal"));
+
+        // Keychain lookup error (e.g. locked Keychain) stays an ordinary error.
+        let lookup_err = collect_anthropic_secret_ref_with_refresh(
+            &reference,
+            None,
+            |_| Err(anyhow!("macOS Keychain lookup failed: locked")),
+            |_url, _headers| unreachable!("usage must not be called"),
+            |_| unreachable!("refresh must not be called"),
+        )
+        .unwrap_err();
+        assert!(!lookup_err.is::<SignedOut>());
     }
 
     #[test]
@@ -6436,6 +7432,184 @@ mod tests {
     }
 
     #[test]
+    fn missing_claude_credential_is_signed_out_with_a_login_hint() {
+        let dir = std::env::temp_dir().join(format!("herdr-signed-out-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed",
+            "label": "Claude (lapsed)",
+            "authType": "oauth",
+            "source": "claude-code",
+            "configDir": dir,
+        }))
+        .unwrap();
+        let error = collect_anthropic(&spec).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        let signed_out = error.downcast_ref::<SignedOut>().expect("signed out");
+        assert!(signed_out.hint.starts_with("CLAUDE_CONFIG_DIR="));
+        assert!(signed_out.hint.ends_with("claude /login"));
+    }
+
+    #[test]
+    fn signed_out_account_drops_cache_and_renders_one_dim_line_in_its_group() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let cached = test_account("lapsed", "Claude (lapsed)", 64.0);
+        let hint = "CLAUDE_CONFIG_DIR=~/.claude-accounts/lapsed claude /login";
+        let lapsed = account_for_collection_error(&spec, Some(cached), signed_out(hint));
+        assert_eq!(lapsed.limits.len(), 1);
+        assert_eq!(lapsed.limits[0].status, LimitStatus::SignedOut);
+        assert_eq!(lapsed.limits[0].detail, hint);
+        assert!(lapsed.error.is_empty());
+        assert!(serde_json::to_value(&lapsed)
+            .unwrap()
+            .get("error")
+            .is_none());
+        assert!(lapsed.limits[0].remaining_percent.is_none());
+
+        let accounts = [
+            test_account("first", "Claude (first)", 28.0),
+            lapsed,
+            test_account("last", "Claude (last)", 90.0),
+        ];
+        let raw = render(&Config::default(), &accounts, false, 100);
+        let line = "Claude (lapsed) · signed out · CLAUDE_CONFIG_DIR=~/.claude-accounts/lapsed claude /login";
+        assert!(raw.contains(&format!("\x1b[2m{line}")));
+        let output = strip_ansi(&raw);
+        let lines: Vec<_> = output.lines().map(str::trim_end).collect();
+        let at = lines.iter().position(|text| *text == line).unwrap();
+        // Stays in place within its provider group, with nothing beneath it
+        // but the card separator, and no warning marker.
+        assert!(lines[..at]
+            .iter()
+            .any(|text| text.starts_with("Claude (first)")));
+        assert!(lines[at..]
+            .iter()
+            .any(|text| text.starts_with("Claude (last)")));
+        assert_eq!(lines[at + 1], "");
+        assert!(!output.contains('⚠'));
+    }
+
+    #[test]
+    fn signed_out_forced_refresh_invalidates_disk_cache_for_subsequent_collection() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-disk",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let cache_file = std::env::temp_dir().join(format!(
+            "herdr-signed-out-cache-{}-{}.json",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+
+        // Initial collection succeeds and writes the disk cache.
+        let initial = collect_account_with(&spec, &cache_file, 180, false, |_| {
+            Ok(CollectedCapacity::limits(vec![quota_limit(
+                "5h",
+                Some(28.0),
+                None,
+            )]))
+        });
+        assert_eq!(initial.limits[0].status, LimitStatus::Ok);
+        assert!(cache_file.exists());
+
+        // Ordinary collection within refreshSeconds reuses the disk cache.
+        let from_cache = collect_account_with(&spec, &cache_file, 180, false, |_| {
+            unreachable!("fresh disk cache must be reused before sign-out")
+        });
+        assert_eq!(from_cache.limits[0].remaining_percent, Some(72.0));
+
+        // Forced refresh (pressing `r`) sees conclusive SignedOut and removes the disk cache.
+        let hint = "CLAUDE_CONFIG_DIR=~/.claude-accounts/lapsed claude /login";
+        let forced = collect_account_with(&spec, &cache_file, 180, true, |_| Err(signed_out(hint)));
+        assert_eq!(forced.limits[0].status, LimitStatus::SignedOut);
+        assert_eq!(forced.limits[0].detail, hint);
+        assert!(forced.error.is_empty());
+        assert!(!cache_file.exists());
+
+        // Reopening the pane (ordinary collection within refreshSeconds) must not
+        // resurrect the pre-logout quota from disk.
+        let reopened =
+            collect_account_with(&spec, &cache_file, 180, false, |_| Err(signed_out(hint)));
+        assert_eq!(reopened.limits[0].status, LimitStatus::SignedOut);
+        assert!(reopened.limits[0].remaining_percent.is_none());
+        assert!(reopened.error.is_empty());
+
+        let _ = fs::remove_file(&cache_file);
+    }
+
+    #[test]
+    fn signed_out_render_shows_hint_in_wide_compact_mode_and_preserves_dim_status_when_narrow() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let hint = "CLAUDE_CONFIG_DIR=~/.claude-accounts/lapsed claude /login";
+        let lapsed = account_for_collection_error(&spec, None, signed_out(hint));
+
+        // Explicit compact mode at 120 columns still shows the full login command.
+        let compact_wide = render(&Config::default(), std::slice::from_ref(&lapsed), true, 120);
+        let full_line = format!("Claude (lapsed) · signed out · {hint}");
+        assert!(compact_wide.contains(&format!("\x1b[2m{full_line}\x1b[0m")));
+
+        // Below 20 columns the narrow fallback still dims the line and preserves
+        // the signed-out status within the pane width.
+        for width in [12, 14, 18, 24, 30] {
+            let raw = render(
+                &Config::default(),
+                std::slice::from_ref(&lapsed),
+                false,
+                width,
+            );
+            let dimmed_line = raw
+                .lines()
+                .find(|line| line.starts_with("\x1b[2m") && strip_ansi(line).contains("signed out"))
+                .unwrap_or_else(|| {
+                    panic!("expected dimmed signed-out line at width {width}, got:\n{raw}")
+                });
+            let visible = strip_ansi(dimmed_line);
+            assert!(
+                UnicodeWidthStr::width(visible.as_str()) <= width,
+                "width {width} exceeded by {visible:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn login_hints_quote_paths_with_spaces_and_quotes_for_shell_assignment() {
+        let home = home_dir();
+        assert_eq!(
+            claude_login_hint(&home.join(".claude-accounts/work")),
+            "CLAUDE_CONFIG_DIR=~/.claude-accounts/work claude /login"
+        );
+        assert_eq!(
+            claude_login_hint(&home.join("Claude Work")),
+            "CLAUDE_CONFIG_DIR=~/'Claude Work' claude /login"
+        );
+        assert_eq!(
+            claude_login_hint(&home.join("Bob's Claude")),
+            "CLAUDE_CONFIG_DIR=~/'Bob'\\''s Claude' claude /login"
+        );
+        assert_eq!(
+            codex_login_hint(Path::new("~/Codex Work")),
+            "CODEX_HOME=~/'Codex Work' codex login"
+        );
+        assert_eq!(
+            codex_login_hint(Path::new("/tmp/Bob's \"Codex\"")),
+            "CODEX_HOME='/tmp/Bob'\\''s \"Codex\"' codex login"
+        );
+    }
+
+    #[test]
     fn fresh_failure_error_is_not_rendered_twice() {
         let error = "no Claude OAuth credential in /missing";
         let mut account = test_account("personal", "Personal", 28.0);
@@ -6608,10 +7782,73 @@ mod tests {
             json!({"id": 2, "result": {"account": {"type": "chatgpt"}}}),
         ]
         .into_iter();
-        let (account, limits) =
-            collect_app_server_responses(|| Ok(messages.next().expect("test message"))).unwrap();
+        let CodexAppServerResponse::Active {
+            account,
+            rate_limits: limits,
+        } = collect_app_server_responses(|| Ok(messages.next().expect("test message"))).unwrap()
+        else {
+            panic!("expected active codex account");
+        };
         assert_eq!(account.pointer("/account/type"), Some(&json!("chatgpt")));
         assert!(limits.get("rateLimits").is_some());
+    }
+
+    #[test]
+    fn codex_app_server_signed_out_is_independent_of_rate_limit_error_and_order() {
+        // Rate-limit auth error arrives BEFORE account/read reports explicit null.
+        let mut rate_limit_first = vec![
+            json!({"id": 3, "error": {"code": -32000, "message": "not authenticated"}}),
+            json!({"id": 2, "result": {"account": null}}),
+        ]
+        .into_iter();
+        assert!(matches!(
+            collect_app_server_responses(|| Ok(rate_limit_first.next().expect("test message")))
+                .unwrap(),
+            CodexAppServerResponse::SignedOut
+        ));
+
+        // account/read reports explicit null BEFORE rate-limit reply arrives.
+        let mut account_first = vec![
+            json!({"id": 2, "result": {"account": null}}),
+            json!({"id": 3, "error": {"code": -32000, "message": "not authenticated"}}),
+        ]
+        .into_iter();
+        assert!(matches!(
+            collect_app_server_responses(|| Ok(account_first.next().expect("test message")))
+                .unwrap(),
+            CodexAppServerResponse::SignedOut
+        ));
+
+        // Malformed account/read result `{}` (missing `"account"` key) stays a
+        // collection error rather than a conclusive logout.
+        let mut malformed = vec![
+            json!({"id": 3, "result": {"rateLimits": {}}}),
+            json!({"id": 2, "result": {}}),
+        ]
+        .into_iter();
+        let malformed_err =
+            collect_app_server_responses(|| Ok(malformed.next().expect("test message")))
+                .unwrap_err();
+        assert!(malformed_err.to_string().contains("omitted account"));
+
+        // Signed-in account with a rate-limit error propagates the rate-limit error.
+        let mut active_with_error = vec![
+            json!({"id": 3, "error": {"code": -32000, "message": "upstream 503"}}),
+            json!({"id": 2, "result": {"account": {"type": "chatgpt"}}}),
+        ]
+        .into_iter();
+        let rate_err =
+            collect_app_server_responses(|| Ok(active_with_error.next().expect("test message")))
+                .unwrap_err();
+        assert!(rate_err.to_string().contains("upstream 503"));
+
+        // collect_openai_with maps SignedOut to a shell-safe CODEX_HOME login hint.
+        let err = collect_openai_with(Path::new("~/Codex Work"), || {
+            Ok(CodexAppServerResponse::SignedOut)
+        })
+        .unwrap_err();
+        let so = err.downcast_ref::<SignedOut>().expect("signed out");
+        assert_eq!(so.hint, "CODEX_HOME=~/'Codex Work' codex login");
     }
 
     #[test]
@@ -6817,7 +8054,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_antigravity_user_status_per_model_and_dedups_same_id() {
+    fn parses_antigravity_user_status_and_aggregates_model_pools() {
         let payload = json!({
             "userStatus": {
                 "email": "private@example.com",
@@ -6832,7 +8069,6 @@ mod tests {
                     "clientModelConfigs": [
                         {
                             "label": "Gemini 3.1 Pro (High)",
-                            "modelOrAlias": { "model": "gemini-3.1-pro" },
                             "quotaInfo": {
                                 "remainingFraction": 0.65,
                                 "resetTime": "2026-11-20T22:00:00Z"
@@ -6840,23 +8076,13 @@ mod tests {
                         },
                         {
                             "label": "Gemini 3.1 Pro (Low)",
-                            "modelOrAlias": { "model": "gemini-3.1-pro" },
                             "quotaInfo": {
                                 "remainingFraction": 0.90,
                                 "resetTime": "2026-11-20T23:00:00Z"
                             }
                         },
                         {
-                            "label": "Gemini 2.5 Pro",
-                            "modelOrAlias": { "model": "MODEL_PLACEHOLDER_M18" },
-                            "quotaInfo": {
-                                "remainingFraction": 0.80,
-                                "resetTime": "2026-11-20T21:30:00Z"
-                            }
-                        },
-                        {
                             "label": "Gemini 3 Flash",
-                            "modelOrAlias": { "model": "gemini-3-flash" },
                             "quotaInfo": {
                                 "remainingFraction": 1.0,
                                 "resetTime": "2026-11-20T22:00:00Z"
@@ -6880,27 +8106,16 @@ mod tests {
                 }
             }
         });
-        let collected = parse_antigravity_user_status(&payload)
-            .unwrap()
-            .into_collected();
+        let collected = parse_antigravity_user_status(&payload).unwrap();
         assert_eq!(collected.credential_label, "Google AI Ultra");
         assert!(!collected.credential_label.contains("private@example.com"));
-        let names: Vec<_> = collected.limits.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "Gemini 2.5 Pro",
-                "gemini-3-flash",
-                "gemini-3.1-pro",
-                "Claude Sonnet 4.5 (Thinking)",
-                "GPT-OSS 120B",
-            ]
-        );
-        assert!((collected.limits[0].remaining_percent.unwrap() - 80.0).abs() < 1e-6);
+        assert_eq!(collected.limits.len(), 3);
+        assert_eq!(collected.limits[0].name, "Gemini Pro");
+        assert!((collected.limits[0].remaining_percent.unwrap() - 65.0).abs() < 1e-6);
+        assert_eq!(collected.limits[1].name, "Gem Flash");
         assert!((collected.limits[1].remaining_percent.unwrap() - 100.0).abs() < 1e-6);
-        assert!((collected.limits[2].remaining_percent.unwrap() - 65.0).abs() < 1e-6);
-        assert!((collected.limits[3].remaining_percent.unwrap() - 35.0).abs() < 1e-6);
-        assert!((collected.limits[4].remaining_percent.unwrap() - 50.0).abs() < 1e-6);
+        assert_eq!(collected.limits[2].name, "Claude/GPT");
+        assert!((collected.limits[2].remaining_percent.unwrap() - 35.0).abs() < 1e-6);
     }
 
     #[test]
@@ -6916,31 +8131,17 @@ mod tests {
                     "modelId": "gemini-2.5-pro",
                     "remainingFraction": 0.80,
                     "resetTime": "2026-11-20T20:00:00Z"
-                },
-                {
-                    "modelId": "gemini-2.5-pro",
-                    "remainingFraction": 0.90,
-                    "resetTime": "2026-11-20T22:00:00Z"
                 }
             ]
         });
-        let collected = parse_antigravity_cloudcode_quota(&payload, "Google AI Pro".into())
-            .unwrap()
-            .into_collected();
+        let collected =
+            parse_antigravity_cloudcode_quota(&payload, "Google AI Pro".into()).unwrap();
         assert_eq!(collected.credential_label, "Google AI Pro");
         assert_eq!(collected.limits.len(), 2);
-        assert_eq!(collected.limits[0].name, "gemini-2.5-flash");
-        assert!((collected.limits[0].remaining_percent.unwrap() - 95.0).abs() < 1e-6);
-        assert_eq!(
-            collected.limits[0].resets_at,
-            parse_time(Some(&json!("2026-11-20T21:00:00Z")))
-        );
-        assert_eq!(collected.limits[1].name, "gemini-2.5-pro");
-        assert!((collected.limits[1].remaining_percent.unwrap() - 80.0).abs() < 1e-6);
-        assert_eq!(
-            collected.limits[1].resets_at,
-            parse_time(Some(&json!("2026-11-20T20:00:00Z")))
-        );
+        assert_eq!(collected.limits[0].name, "Gemini Pro");
+        assert!((collected.limits[0].remaining_percent.unwrap() - 80.0).abs() < 1e-6);
+        assert_eq!(collected.limits[1].name, "Gem Flash");
+        assert!((collected.limits[1].remaining_percent.unwrap() - 95.0).abs() < 1e-6);
     }
 
     #[test]
@@ -7015,7 +8216,7 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
         .unwrap();
         assert!(!is_summary);
         assert_eq!(calls.len(), 2);
-        assert_eq!(collected.limits[0].name, "Gemini 3.1 Pro (High)");
+        assert_eq!(collected.limits[0].name, "Gemini Pro");
         assert!((collected.limits[0].remaining_percent.unwrap() - 75.0).abs() < 1e-6);
 
         let error = collect_antigravity_from_endpoint_with(
@@ -7090,7 +8291,7 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
         )
         .unwrap();
         assert_eq!(collected.credential_label, "Google AI Pro");
-        assert_eq!(collected.limits[0].name, "gemini-2.5-pro");
+        assert_eq!(collected.limits[0].name, "Gemini Pro");
         assert!((collected.limits[0].remaining_percent.unwrap() - 60.0).abs() < 1e-6);
 
         let err = collect_antigravity_cloudcode_with(
@@ -7108,7 +8309,7 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
     #[test]
     fn antigravity_summary_is_merged_with_gemini_model_quota() {
         // Live shape: the summary only reports the Claude/GPT group, while the
-        // exhausted Gemini models appear only in retrieveUserQuota.
+        // exhausted Gemini pools appear only in retrieveUserQuota.
         let oauth = json!({
             "access_token": "live-access-token",
             "expiry": (Utc::now() + Duration::hours(1)).to_rfc3339()
@@ -7148,25 +8349,11 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
         let names: Vec<_> = collected.limits.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(
             names,
-            vec![
-                "gemini-3-flash",
-                "gemini-4-hydrogen-sonar",
-                "5h · Cl/GPT",
-                "7d · Cl/GPT",
-            ]
+            vec!["Gemini", "Gem Flash", "5h · Cl/GPT", "7d · Cl/GPT"]
         );
         assert_eq!(collected.limits[0].remaining_percent, Some(0.0));
-        assert_eq!(
-            collected.limits[0].resets_at,
-            parse_time(Some(&json!("2026-12-13T10:50:05Z")))
-        );
         assert_eq!(collected.limits[1].remaining_percent, Some(0.0));
-        assert_eq!(
-            collected.limits[1].resets_at,
-            parse_time(Some(&json!("2026-12-13T10:50:05Z")))
-        );
         assert!((collected.limits[2].remaining_percent.unwrap() - 65.467846).abs() < 1e-4);
-        assert!((collected.limits[3].remaining_percent.unwrap() - 82.73393).abs() < 1e-4);
         assert_eq!(collected.credential_label, "Google AI Pro");
     }
 
@@ -7182,28 +8369,22 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
                         "buckets": [{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0}]
                     }]}))
                 } else {
-                    Ok(
-                        json!({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
-                            {
-                                "label": "Gemini 3.1 Pro (High)",
-                                "modelOrAlias": {"model": "gemini-3.1-pro"},
-                                "quotaInfo": {"remainingFraction": 0.0}
-                            },
-                            {"label": "Claude Opus 5.5", "quotaInfo": {"remainingFraction": 1.0}}
-                        ]}}}),
-                    )
+                    Ok(json!({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
+                        {"label": "Gemini 3.1 Pro (High)", "quotaInfo": {"remainingFraction": 0.0}},
+                        {"label": "Claude Opus 5.5", "quotaInfo": {"remainingFraction": 1.0}}
+                    ]}}}))
                 }
             },
         )
         .unwrap();
         assert!(is_summary);
         let names: Vec<_> = collected.limits.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(names, vec!["gemini-3.1-pro", "5h · Cl/GPT"]);
+        assert_eq!(names, vec!["Gemini Pro", "5h · Cl/GPT"]);
         assert_eq!(collected.limits[0].remaining_percent, Some(0.0));
     }
 
     #[test]
-    fn antigravity_summary_ignores_gemini_groups_and_shows_per_model_rows() {
+    fn antigravity_summary_ignores_gemini_groups_and_shows_per_model_pools() {
         let oauth = json!({
             "access_token": "live-access-token",
             "expiry": (Utc::now() + Duration::hours(1)).to_rfc3339()
@@ -7229,8 +8410,7 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
         });
 
         // Remote path: Gemini summary groups are ignored; Gemini rows come only
-        // from retrieveUserQuota using Google's model IDs while non-Gemini
-        // windows come from the summary.
+        // from retrieveUserQuota while non-Gemini windows come from the summary.
         let remote = collect_antigravity_cloudcode_with(
             &oauth,
             &AntigravityOAuthStore::None,
@@ -7256,12 +8436,7 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
         let remote_names: Vec<_> = remote.limits.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(
             remote_names,
-            vec![
-                "gemini-3-flash",
-                "gemini-4-hydrogen-sonar",
-                "5h · Cl/GPT",
-                "7d · Cl/GPT",
-            ]
+            vec!["Gemini", "Gem Flash", "5h · Cl/GPT", "7d · Cl/GPT"]
         );
         assert_eq!(remote.limits[0].remaining_percent, Some(0.0));
         assert_eq!(remote.limits[1].remaining_percent, Some(0.0));
@@ -7276,21 +8451,11 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
                 if url.ends_with("RetrieveUserQuotaSummary") {
                     Ok(summary.clone())
                 } else {
-                    Ok(
-                        json!({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
-                            {
-                                "label": "Gemini 4 Hydrogen Sonar",
-                                "modelOrAlias": {"model": "gemini-4-hydrogen-sonar"},
-                                "quotaInfo": {"remainingFraction": 0.0}
-                            },
-                            {
-                                "label": "Gemini 3 Flash",
-                                "modelOrAlias": {"model": "gemini-3-flash"},
-                                "quotaInfo": {"remainingFraction": 0.0}
-                            },
-                            {"label": "Claude Opus 5.5", "quotaInfo": {"remainingFraction": 1.0}}
-                        ]}}}),
-                    )
+                    Ok(json!({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
+                        {"label": "Gemini 4 Hydrogen Sonar", "quotaInfo": {"remainingFraction": 0.0}},
+                        {"label": "Gemini 3 Flash", "quotaInfo": {"remainingFraction": 0.0}},
+                        {"label": "Claude Opus 5.5", "quotaInfo": {"remainingFraction": 1.0}}
+                    ]}}}))
                 }
             },
         )
@@ -7299,12 +8464,7 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
         let local_names: Vec<_> = local.limits.iter().map(|l| l.name.as_str()).collect();
         assert_eq!(
             local_names,
-            vec![
-                "gemini-3-flash",
-                "gemini-4-hydrogen-sonar",
-                "5h · Cl/GPT",
-                "7d · Cl/GPT",
-            ]
+            vec!["Gemini", "Gem Flash", "5h · Cl/GPT", "7d · Cl/GPT"]
         );
         assert_eq!(local.limits[0].remaining_percent, Some(0.0));
         assert_eq!(local.limits[1].remaining_percent, Some(0.0));
@@ -7313,16 +8473,14 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
     }
 
     #[test]
-    fn antigravity_summary_cases_show_each_gemini_model_row() {
+    fn antigravity_round3_summary_cases_show_each_per_model_pool_once() {
         let oauth = json!({
             "access_token": "live-access-token",
             "expiry": (Utc::now() + Duration::hours(1)).to_rfc3339()
         });
 
-        // Case 1 (round-4 finding): flat summary naming `gemini-2.5-pro` at 80%
-        // is ignored; both `gemini-2.5-pro` (100%) and `gemini-3.1-pro` (0%)
-        // appear as distinct rows with their own fractions and reset times on
-        // both remote and local paths.
+        // Case 1: flat summary naming `gemini-2.5-pro` at 80% is ignored so the
+        // exhausted `gemini-3.1-pro` (0%) is visible in the per-model Pro pool.
         let flat_pro_summary = json!({
             "buckets": [{
                 "modelId": "gemini-2.5-pro",
@@ -7343,16 +8501,8 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
                 } else {
                     Ok(json!({
                         "buckets": [
-                            {
-                                "modelId": "gemini-2.5-pro",
-                                "remainingFraction": 1.0,
-                                "resetTime": "2026-12-14T10:00:00Z"
-                            },
-                            {
-                                "modelId": "gemini-3.1-pro",
-                                "remainingFraction": 0.0,
-                                "resetTime": "2026-12-14T15:00:00Z"
-                            }
+                            {"modelId": "gemini-2.5-pro", "remainingFraction": 1.0},
+                            {"modelId": "gemini-3.1-pro", "remainingFraction": 0.0}
                         ]
                     }))
                 }
@@ -7365,67 +8515,10 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
             .iter()
             .map(|l| l.name.as_str())
             .collect();
-        assert_eq!(case1_remote_names, vec!["gemini-2.5-pro", "gemini-3.1-pro"]);
-        assert!((case1_remote.limits[0].remaining_percent.unwrap() - 100.0).abs() < 1e-6);
-        assert_eq!(
-            case1_remote.limits[0].resets_at,
-            parse_time(Some(&json!("2026-12-14T10:00:00Z")))
-        );
-        assert_eq!(case1_remote.limits[1].remaining_percent, Some(0.0));
-        assert_eq!(
-            case1_remote.limits[1].resets_at,
-            parse_time(Some(&json!("2026-12-14T15:00:00Z")))
-        );
+        assert_eq!(case1_remote_names, vec!["Gemini Pro"]);
+        assert_eq!(case1_remote.limits[0].remaining_percent, Some(0.0));
 
         let (case1_local, is_summary) = collect_antigravity_from_endpoint_with(
-            "https://127.0.0.1:45123",
-            None,
-            |url, _body, _headers| {
-                if url.ends_with("RetrieveUserQuotaSummary") {
-                    Ok(flat_pro_summary.clone())
-                } else {
-                    Ok(
-                        json!({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
-                            {
-                                "label": "Gemini 2.5 Pro",
-                                "modelOrAlias": {"model": "gemini-2.5-pro"},
-                                "quotaInfo": {
-                                    "remainingFraction": 1.0,
-                                    "resetTime": "2026-12-14T10:00:00Z"
-                                }
-                            },
-                            {
-                                "label": "Gemini 3.1 Pro",
-                                "modelOrAlias": {"model": "gemini-3.1-pro"},
-                                "quotaInfo": {
-                                    "remainingFraction": 0.0,
-                                    "resetTime": "2026-12-14T15:00:00Z"
-                                }
-                            }
-                        ]}}}),
-                    )
-                }
-            },
-        )
-        .unwrap();
-        assert!(!is_summary);
-        let case1_local_names: Vec<_> =
-            case1_local.limits.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(case1_local_names, vec!["gemini-2.5-pro", "gemini-3.1-pro"]);
-        assert!((case1_local.limits[0].remaining_percent.unwrap() - 100.0).abs() < 1e-6);
-        assert_eq!(
-            case1_local.limits[0].resets_at,
-            parse_time(Some(&json!("2026-12-14T10:00:00Z")))
-        );
-        assert_eq!(case1_local.limits[1].remaining_percent, Some(0.0));
-        assert_eq!(
-            case1_local.limits[1].resets_at,
-            parse_time(Some(&json!("2026-12-14T15:00:00Z")))
-        );
-
-        // Label-only local configs without modelId / modelOrAlias also stay
-        // separate instead of collapsing into a family name.
-        let (case1_local_labels, _) = collect_antigravity_from_endpoint_with(
             "https://127.0.0.1:45123",
             None,
             |url, _body, _headers| {
@@ -7442,18 +8535,15 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
             },
         )
         .unwrap();
-        let label_only_names: Vec<_> = case1_local_labels
-            .limits
-            .iter()
-            .map(|l| l.name.as_str())
-            .collect();
-        assert_eq!(label_only_names, vec!["Gemini 2.5 Pro", "Gemini 3.1 Pro"]);
-        assert!((case1_local_labels.limits[0].remaining_percent.unwrap() - 100.0).abs() < 1e-6);
-        assert_eq!(case1_local_labels.limits[1].remaining_percent, Some(0.0));
+        assert!(!is_summary);
+        let case1_local_names: Vec<_> =
+            case1_local.limits.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(case1_local_names, vec!["Gemini Pro"]);
+        assert_eq!(case1_local.limits[0].remaining_percent, Some(0.0));
 
         // Case 2a & 2b: summary groups named `Gemini Pro and Flash` or `Gemini Pro`
-        // with an opaque `modelId` are both ignored; every reported Gemini model
-        // appears as its own row alongside non-Gemini summary windows.
+        // with an opaque `modelId` are both ignored; every per-model Gemini pool
+        // appears once alongside non-Gemini summary windows.
         for gemini_summary_with_clgpt in [
             json!({
                 "groups": [
@@ -7507,12 +8597,9 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
             )
             .unwrap();
             let remote_names: Vec<_> = remote.limits.iter().map(|l| l.name.as_str()).collect();
-            assert_eq!(
-                remote_names,
-                vec!["gemini-3-flash", "gemini-3.1-pro", "5h · Cl/GPT"]
-            );
-            assert_eq!(remote.limits[0].remaining_percent, Some(0.0));
-            assert!((remote.limits[1].remaining_percent.unwrap() - 100.0).abs() < 1e-6);
+            assert_eq!(remote_names, vec!["Gemini Pro", "Gem Flash", "5h · Cl/GPT"]);
+            assert!((remote.limits[0].remaining_percent.unwrap() - 100.0).abs() < 1e-6);
+            assert_eq!(remote.limits[1].remaining_percent, Some(0.0));
             assert!((remote.limits[2].remaining_percent.unwrap() - 65.0).abs() < 1e-6);
 
             let (local, is_summary) = collect_antigravity_from_endpoint_with(
@@ -7523,16 +8610,8 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
                         Ok(gemini_summary_with_clgpt.clone())
                     } else {
                         Ok(json!({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
-                            {
-                                "label": "Gemini 3.1 Pro (High)",
-                                "modelOrAlias": {"model": "gemini-3.1-pro"},
-                                "quotaInfo": {"remainingFraction": 1.0}
-                            },
-                            {
-                                "label": "Gemini 3 Flash",
-                                "modelOrAlias": {"model": "gemini-3-flash"},
-                                "quotaInfo": {"remainingFraction": 0.0}
-                            },
+                            {"label": "Gemini 3.1 Pro (High)", "quotaInfo": {"remainingFraction": 1.0}},
+                            {"label": "Gemini 3 Flash", "quotaInfo": {"remainingFraction": 0.0}},
                             {"label": "Claude Opus 5.5", "quotaInfo": {"remainingFraction": 1.0}}
                         ]}}}))
                     }
@@ -7541,99 +8620,17 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
             .unwrap();
             assert!(is_summary);
             let local_names: Vec<_> = local.limits.iter().map(|l| l.name.as_str()).collect();
-            assert_eq!(
-                local_names,
-                vec!["gemini-3-flash", "gemini-3.1-pro", "5h · Cl/GPT"]
-            );
-            assert_eq!(local.limits[0].remaining_percent, Some(0.0));
-            assert!((local.limits[1].remaining_percent.unwrap() - 100.0).abs() < 1e-6);
+            assert_eq!(local_names, vec!["Gemini Pro", "Gem Flash", "5h · Cl/GPT"]);
+            assert!((local.limits[0].remaining_percent.unwrap() - 100.0).abs() < 1e-6);
+            assert_eq!(local.limits[1].remaining_percent, Some(0.0));
             assert!((local.limits[2].remaining_percent.unwrap() - 65.0).abs() < 1e-6);
         }
     }
 
     #[test]
-    fn antigravity_summary_keeps_gemini_identified_by_label_with_non_gemini_alias() {
-        let summary = json!({
-            "groups": [{
-                "displayName": "Claude and GPT models",
-                "buckets": [{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.65}]
-            }]
-        });
-        let expected_reset = parse_time(Some(&json!("2026-12-15T10:00:00Z")));
-
-        // Local path: label identifies Gemini while alias (`pro-2.5`) is displayed.
-        let (local, is_summary) = collect_antigravity_from_endpoint_with(
-            "https://127.0.0.1:45123",
-            None,
-            |url, _body, _headers| {
-                if url.ends_with("RetrieveUserQuotaSummary") {
-                    Ok(summary.clone())
-                } else {
-                    Ok(
-                        json!({"userStatus": {"cascadeModelConfigData": {"clientModelConfigs": [
-                            {
-                                "label": "Gemini 2.5 Pro",
-                                "modelOrAlias": {"alias": "pro-2.5"},
-                                "quotaInfo": {
-                                    "remainingFraction": 0.0,
-                                    "resetTime": "2026-12-15T10:00:00Z"
-                                }
-                            },
-                            {"label": "Claude Opus 5.5", "quotaInfo": {"remainingFraction": 1.0}}
-                        ]}}}),
-                    )
-                }
-            },
-        )
-        .unwrap();
-        assert!(is_summary);
-        let local_names: Vec<_> = local.limits.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(local_names, vec!["pro-2.5", "5h · Cl/GPT"]);
-        assert_eq!(local.limits[0].remaining_percent, Some(0.0));
-        assert_eq!(local.limits[0].resets_at, expected_reset);
-        assert!((local.limits[1].remaining_percent.unwrap() - 65.0).abs() < 1e-6);
-
-        // Remote path: same recognition from label/displayName while displaying reported ID/alias.
-        let oauth = json!({
-            "access_token": "live-access-token",
-            "expiry": (Utc::now() + Duration::hours(1)).to_rfc3339()
-        });
-        let remote = collect_antigravity_cloudcode_with(
-            &oauth,
-            &AntigravityOAuthStore::None,
-            |url, _body, _headers| {
-                if url.contains("retrieveUserQuotaSummary") {
-                    Ok(summary.clone())
-                } else if url.contains("loadCodeAssist") {
-                    Ok(json!({"paidTier": {"name": "Google AI Pro"}}))
-                } else {
-                    Ok(json!({
-                        "buckets": [
-                            {
-                                "label": "Gemini 2.5 Pro",
-                                "modelId": "pro-2.5",
-                                "remainingFraction": 0.0,
-                                "resetTime": "2026-12-15T10:00:00Z"
-                            },
-                            {"modelId": "claude-opus-5-5-high", "remainingFraction": 1.0}
-                        ]
-                    }))
-                }
-            },
-            |_| unreachable!(),
-        )
-        .unwrap();
-        let remote_names: Vec<_> = remote.limits.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(remote_names, vec!["pro-2.5", "5h · Cl/GPT"]);
-        assert_eq!(remote.limits[0].remaining_percent, Some(0.0));
-        assert_eq!(remote.limits[0].resets_at, expected_reset);
-        assert!((remote.limits[1].remaining_percent.unwrap() - 65.0).abs() < 1e-6);
-    }
-
-    #[test]
     fn antigravity_local_summary_falls_back_to_command_model_configs_and_keeps_summary() {
         // GetUserStatus omits clientModelConfigs; GetCommandModelConfigs provides
-        // exhausted `gemini-3.1-pro` to combine with the saved summary.
+        // exhausted Gemini Pro to merge with the saved summary.
         let (collected, is_summary) = collect_antigravity_from_endpoint_with(
             "https://127.0.0.1:45123",
             None,
@@ -7648,11 +8645,7 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
                 } else {
                     assert!(url.ends_with("GetCommandModelConfigs"));
                     Ok(json!({"clientModelConfigs": [
-                        {
-                            "label": "Gemini 3.1 Pro (High)",
-                            "modelOrAlias": {"model": "gemini-3.1-pro"},
-                            "quotaInfo": {"remainingFraction": 0.0}
-                        },
+                        {"label": "Gemini 3.1 Pro (High)", "quotaInfo": {"remainingFraction": 0.0}},
                         {"label": "Claude Opus 5.5", "quotaInfo": {"remainingFraction": 1.0}}
                     ]}))
                 }
@@ -7661,7 +8654,7 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
         .unwrap();
         assert!(is_summary);
         let names: Vec<_> = collected.limits.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(names, vec!["gemini-3.1-pro", "5h · Cl/GPT"]);
+        assert_eq!(names, vec!["Gemini Pro", "5h · Cl/GPT"]);
         assert_eq!(collected.limits[0].remaining_percent, Some(0.0));
         assert!((collected.limits[1].remaining_percent.unwrap() - 75.0).abs() < 1e-6);
 
@@ -7881,7 +8874,6 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
 
     #[test]
     fn renders_antigravity_card_within_pane_widths() {
-        let now = Utc::now();
         let account = CapacityAccount {
             provider: "antigravity".into(),
             account_id: "google-pro".into(),
@@ -7891,46 +8883,13 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
             capacity_scope: "subscription_quota".into(),
             limits: vec![
                 CapacityLimit {
-                    name: "gemini-3-flash".into(),
+                    name: "5h · Gemini".into(),
                     kind: "quota".into(),
                     unit: "percent".into(),
                     remaining: None,
                     total: None,
-                    remaining_percent: Some(0.0),
-                    resets_at: Some(now + Duration::hours(2) + Duration::minutes(12)),
-                    status: LimitStatus::Ok,
-                    detail: String::new(),
-                },
-                CapacityLimit {
-                    name: "gemini-4-hydrogen-sonar".into(),
-                    kind: "quota".into(),
-                    unit: "percent".into(),
-                    remaining: None,
-                    total: None,
-                    remaining_percent: Some(0.0),
-                    resets_at: Some(now + Duration::hours(2) + Duration::minutes(12)),
-                    status: LimitStatus::Ok,
-                    detail: String::new(),
-                },
-                CapacityLimit {
-                    name: "gemini-2.5-pro".into(),
-                    kind: "quota".into(),
-                    unit: "percent".into(),
-                    remaining: None,
-                    total: None,
-                    remaining_percent: Some(100.0),
-                    resets_at: Some(now + Duration::hours(5)),
-                    status: LimitStatus::Ok,
-                    detail: String::new(),
-                },
-                CapacityLimit {
-                    name: "5h · Cl/GPT".into(),
-                    kind: "quota".into(),
-                    unit: "percent".into(),
-                    remaining: None,
-                    total: None,
-                    remaining_percent: Some(65.0),
-                    resets_at: Some(now + Duration::hours(2) + Duration::minutes(12)),
+                    remaining_percent: Some(93.0),
+                    resets_at: Some(Utc::now() + Duration::hours(2)),
                     status: LimitStatus::Ok,
                     detail: String::new(),
                 },
@@ -7940,96 +8899,28 @@ LISTEN  0      128    127.0.0.1:49999     0.0.0.0:*         users:((\"other\",pi
                     unit: "percent".into(),
                     remaining: None,
                     total: None,
-                    remaining_percent: Some(83.0),
-                    resets_at: Some(now + Duration::days(3)),
+                    remaining_percent: Some(42.0),
+                    resets_at: Some(Utc::now() + Duration::days(3)),
                     status: LimitStatus::Ok,
                     detail: String::new(),
                 },
             ],
-            fetched_at: now,
+            fetched_at: Utc::now(),
             error: String::new(),
             warning: String::new(),
             collector_fingerprint: String::new(),
         };
-
-        // Full Antigravity model IDs render untruncated at standard/default pane widths (60 and 80)
-        // and all bars in the card align on the widened label column.
-        for width in [60, 80] {
-            let wide = strip_ansi(&render(
-                &Config::default(),
-                std::slice::from_ref(&account),
-                false,
-                width,
-            ));
-            assert!(wide.contains("GOOGLE ANTIGRAVITY"));
-            assert!(wide.contains("Google AI Pro"));
-            assert!(wide.contains("  gemini-3-flash          "));
-            assert!(wide.contains("  gemini-4-hydrogen-sonar "));
-            assert!(wide.contains("  gemini-2.5-pro          "));
-            assert!(wide.contains("  5h · Cl/GPT             "));
-            assert!(wide.contains("  7d · Cl/GPT             "));
-            assert!(!wide.contains('…'));
-            let bar_columns: Vec<usize> = wide
-                .lines()
-                .filter_map(|line| {
-                    line.find(['█', '░'])
-                        .map(|idx| UnicodeWidthStr::width(&line[..idx]))
-                })
-                .collect();
-            assert_eq!(bar_columns.len(), 5);
-            assert!(bar_columns.iter().all(|&col| col == bar_columns[0]));
-        }
-
-        // Other providers keep their unchanged 12-character label width, and a summary-only
-        // Antigravity card (only 5h/7d Cl/GPT) also stays at 12 characters.
-        let mut claude = test_account("personal", "Personal", 72.0);
-        claude.limits.push(CapacityLimit {
-            name: "longer-than-twelve".into(),
-            ..quota_limit("unused", Some(50.0), None)
-        });
-        let combined = strip_ansi(&render(
-            &Config::default(),
-            &[claude, account.clone()],
-            false,
-            80,
-        ));
-        assert!(combined.contains("  5h           "));
-        assert!(combined.contains("  longer-than… "));
-        assert!(combined.contains("  gemini-4-hydrogen-sonar "));
-
-        let mut summary_only = account.clone();
-        summary_only.limits = account.limits[3..].to_vec();
-        let summary_render = strip_ansi(&render(
-            &Config::default(),
-            std::slice::from_ref(&summary_only),
-            false,
-            60,
-        ));
-        let summary_bar_col = summary_render
-            .lines()
-            .find(|line| line.contains("5h · Cl/GPT"))
-            .and_then(|line| {
-                line.find(['█', '░'])
-                    .map(|idx| UnicodeWidthStr::width(&line[..idx]))
-            })
-            .unwrap();
-        assert_eq!(summary_bar_col, 2 + DEFAULT_LIMIT_LABEL_WIDTH + 1);
-
-        // When a non-compact pane is too narrow for the full 23-char ID + bar + % + reset
-        // (e.g. width 36), the long ID truncates with `…` so bar, percentage, and reset fit
-        // without overflowing the pane.
-        let narrow_bar = strip_ansi(&render(
+        let wide = strip_ansi(&render(
             &Config::default(),
             std::slice::from_ref(&account),
             false,
-            36,
+            60,
         ));
-        assert!(narrow_bar.contains("gemini-4-hydro…"));
-        assert!(narrow_bar.contains("gemini-3-flash"));
-        assert!(narrow_bar.contains("  0%  ↻ "));
-
-        // Every width stays strictly within the pane width.
-        for width in 18..=80 {
+        assert!(wide.contains("GOOGLE ANTIGRAVITY"));
+        assert!(wide.contains("Google AI Pro"));
+        assert!(wide.contains("5h · Gemini"));
+        assert!(wide.contains("7d · Cl/GPT"));
+        for width in [18, 20, 28, 36, 60] {
             let output = render(
                 &Config::default(),
                 std::slice::from_ref(&account),

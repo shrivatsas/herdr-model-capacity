@@ -3787,19 +3787,27 @@ fn amp_provider_subscription_line(line: &str) -> bool {
         })
 }
 
-/// Splits an explicit `Workspace <name>: <amount> …` or
-/// `**Workspace <name>:** <amount> …` line into `(name, value)`.
-/// For the plain form, split at the `: ` separator introducing the currency
-/// amount (`$` or `-$`) so colons inside the workspace name are preserved.
-fn split_amp_workspace_line(line: &str) -> Option<(&str, &str)> {
+/// Parses an explicit `Workspace <name>: <amount> remaining…` or
+/// `**Workspace <name>:** <amount> remaining…` line.
+/// For the plain form, evaluates each `: ` separator against the full balance
+/// grammar (amount, ` remaining`, and optional advice suffix) so colons or
+/// currency-like tokens inside the workspace name (such as `Budget: -$10 tier`)
+/// are preserved.
+fn parse_amp_workspace_line(line: &str) -> Option<CapacityLimit> {
+    let parse_candidate = |name: &str, value: &str| {
+        let (remaining, suffix) = value.split_once(" remaining")?;
+        if !valid_amp_name(name) || !valid_amp_advice_suffix(suffix) {
+            return None;
+        }
+        amp_balance_limit(&format!("Workspace {name}"), remaining)
+    };
     if let Some(rest) = line.strip_prefix("**Workspace ") {
-        return rest.split_once(":** ");
+        let (name, value) = rest.split_once(":** ")?;
+        return parse_candidate(name, value);
     }
     let rest = line.strip_prefix("Workspace ")?;
-    rest.match_indices(": ").find_map(|(index, _)| {
-        let value = &rest[index + 2..];
-        (value.starts_with('$') || value.starts_with("-$")).then_some((&rest[..index], value))
-    })
+    rest.rmatch_indices(": ")
+        .find_map(|(index, _)| parse_candidate(&rest[..index], &rest[index + 2..]))
 }
 
 /// The heading of Amp's pricing explanation. Only the `- ` bullets that follow
@@ -3907,22 +3915,27 @@ fn parse_amp_usage_at(output: &str, now: DateTime<Utc>) -> Result<AmpUsage> {
     let mut signed_out = false;
     let mut in_charging_section = false;
     for line in output.lines().map(str::trim) {
-        // Checked before metadata classification: a conclusive signed-out or
-        // authentication-failure marker must win even on a line that also
-        // matches a metadata prefix like "Logged in as ", so metadata
-        // classification can never suppress it.
-        if amp_signed_out_line(line) {
-            signed_out = true;
-            continue;
-        }
         if line == AMP_CHARGING_HEADING {
             in_charging_section = true;
             continue;
         }
-        if in_charging_section && (line.is_empty() || line.starts_with("- ")) {
+        if in_charging_section {
+            if line.is_empty() || line.starts_with("- ") {
+                continue;
+            }
+            in_charging_section = false;
+        }
+        // Checked before metadata classification: a conclusive signed-out or
+        // authentication-failure marker must win even on a line that also
+        // matches a metadata prefix like "Logged in as ", so metadata
+        // classification can never suppress it. Informational sections (such
+        // as the pricing bullets under `## How Usage Is Charged`) and routed
+        // external provider rows are skipped before signed-out detection so
+        // explanatory or external-provider text cannot mark Amp signed out.
+        if amp_signed_out_line(line) {
+            signed_out = true;
             continue;
         }
-        in_charging_section = false;
         if amp_metadata_line(line) {
             continue;
         }
@@ -3967,15 +3980,10 @@ fn parse_amp_usage_at(output: &str, now: DateTime<Utc>) -> Result<AmpUsage> {
             parsed_lines += 1;
             continue;
         }
-        if let Some((name, value)) = split_amp_workspace_line(line) {
-            if let Some((remaining, suffix)) = value.split_once(" remaining") {
-                if valid_amp_name(name) && valid_amp_advice_suffix(suffix) {
-                    if let Some(limit) = amp_balance_limit(&format!("Workspace {name}"), remaining)
-                    {
-                        limits.push(limit);
-                        parsed_lines += 1;
-                    }
-                }
+        if line.starts_with("Workspace ") || line.starts_with("**Workspace ") {
+            if let Some(limit) = parse_amp_workspace_line(line) {
+                limits.push(limit);
+                parsed_lines += 1;
             }
             continue;
         }
@@ -5680,6 +5688,31 @@ mod tests {
         );
 
         for line in [
+            "Workspace Budget: -$10 tier: $5.00 remaining",
+            "**Workspace Budget: -$10 tier:** $5.00 remaining",
+        ] {
+            let output = format!("Individual credits: $1.96 remaining\n{line}");
+            let usage = parse_amp_usage_at(&output, Utc::now()).unwrap();
+            assert!(usage.warning.is_none(), "unexpected warning for {line}");
+            assert_eq!(usage.limits.len(), 2, "expected 2 limits for {line}");
+            assert_eq!(usage.limits[0].name, "Individual credits");
+            assert_eq!(usage.limits[0].remaining, Some(1.96));
+            assert_eq!(usage.limits[1].name, "Workspace Budget: -$10 tier");
+            assert_eq!(usage.limits[1].remaining, Some(5.0));
+        }
+
+        for line in [
+            "Workspace Budget: -$10 tier: -$0.01 remaining - https://ampcode.com/workspaces/budget",
+            "**Workspace Budget: -$10 tier:** -$0.01 remaining - https://ampcode.com/workspaces/budget",
+        ] {
+            let usage = parse_amp_usage_at(line, Utc::now()).unwrap();
+            assert!(usage.warning.is_none(), "unexpected warning for {line}");
+            assert_eq!(usage.limits.len(), 1, "expected 1 limit for {line}");
+            assert_eq!(usage.limits[0].name, "Workspace Budget: -$10 tier");
+            assert_eq!(usage.limits[0].remaining, Some(-0.01));
+        }
+
+        for line in [
             "Workspace Team Subscription: $5.00 remaining",
             "**Workspace Team Subscription:** $5.00 remaining",
         ] {
@@ -5703,6 +5736,27 @@ mod tests {
             );
             assert_eq!(usage.limits[0].remaining, Some(5.0));
         }
+    }
+
+    #[test]
+    fn amp_pricing_section_auth_wording_does_not_mark_amp_signed_out() {
+        let pricing_bullet_only = "Individual credits: $1.96 remaining\n\n\
+            ## How Usage Is Charged\n\n\
+            - Sign in to Amp to see your plan pricing.";
+        let usage = parse_amp_usage_at(pricing_bullet_only, Utc::now()).unwrap();
+        assert!(usage.warning.is_none());
+        assert_eq!(usage.limits.len(), 1);
+        assert_eq!(usage.limits[0].name, "Individual credits");
+        assert_eq!(usage.limits[0].remaining, Some(1.96));
+
+        let with_amp_auth_failure = format!("{pricing_bullet_only}\n\nAuthentication required.");
+        let error = parse_amp_usage_at(&with_amp_auth_failure, Utc::now()).unwrap_err();
+        assert_eq!(error.to_string(), AMP_SIGNED_OUT_ERROR);
+
+        let stray_auth_bullet =
+            "Individual credits: $1.96 remaining\n- Sign in to Amp to see your plan pricing.";
+        let error = parse_amp_usage_at(stray_auth_bullet, Utc::now()).unwrap_err();
+        assert_eq!(error.to_string(), AMP_SIGNED_OUT_ERROR);
     }
 
     #[test]

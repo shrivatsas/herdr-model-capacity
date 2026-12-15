@@ -318,12 +318,15 @@ falling back to a local Antigravity IDE/App language server):
   token and `client_id` (or `ANTIGRAVITY_OAUTH_CLIENT_ID`) are available,
   queries `v1internal:retrieveUserQuotaSummary`, and also calls
   `v1internal:loadCodeAssist` + `v1internal:retrieveUserQuota`. Non-Gemini
-  summary groups (such as Claude/GPT windows) come from
+  summary groups (such as `5h · Cl/GPT` and `7d · Cl/GPT`) come from
   `retrieveUserQuotaSummary` (Gemini groups in the summary are ignored), while
-  Gemini rows come solely from the per-model pools in `retrieveUserQuota`
-  (plus the tier label when absent). If `retrieveUserQuota` fails, the
-  non-Gemini summary alone is returned; when the summary fails or reports no
-  non-Gemini groups, `retrieveUserQuota` is used on its own.
+  Gemini rows come solely from `retrieveUserQuota` (plus the tier label when
+  absent), one row per reported Gemini model labelled with Google's own model
+  ID (for example `gemini-3-flash`, `gemini-4-hydrogen-sonar`,
+  `gemini-2.5-pro`) and its own remaining percentage and reset time. If
+  `retrieveUserQuota` fails, the non-Gemini summary alone is returned; when the
+  summary fails or reports no non-Gemini groups, `retrieveUserQuota` is used on
+  its own.
 - **Local Antigravity IDE/App language server (`"source": "local"` or fallback
   in `"auto"`)**: Finds a running Antigravity IDE or desktop app language
   server process (matching `--app_data_dir` when `configDir` is set), discovers
@@ -332,11 +335,18 @@ falling back to a local Antigravity IDE/App language server):
   `GetCommandModelConfigs` if `GetUserStatus` fails or omits model quota
   configs). Non-Gemini summary groups come from `RetrieveUserQuotaSummary`
   (Gemini groups in the summary are ignored), while Gemini rows come solely
-  from the per-model pools in the model response. If both model calls fail,
-  the non-Gemini summary alone is returned; when the summary fails or reports
-  no non-Gemini groups, the model response is used on its own.
-  TLS verification is relaxed strictly for `127.0.0.1` self-signed certificates
-  and CSRF tokens are redacted from errors.
+  from the per-model response, one row per reported Gemini model using its
+  reported model ID (falling back to its label when no model ID is present). If
+  both model calls fail, the non-Gemini summary alone is returned; when the
+  summary fails or reports no non-Gemini groups, the model response is used on
+  its own. TLS verification is relaxed strictly for `127.0.0.1` self-signed
+  certificates and CSRF tokens are redacted from errors.
+
+Antigravity cards widen their label column so full Gemini model IDs display
+untruncated when the pane width allows, while other providers keep the standard
+12-column label width. In panes too narrow to fit a full model ID alongside the
+bar, percentage, and reset time, the label truncates with `…` so every line
+stays within the pane width.
 
 Ordinary Google AI Studio API keys (`"authType": "api"` or `"source": "api"`)
 do not expose a prepaid balance endpoint and are shown as **unknown**, never as

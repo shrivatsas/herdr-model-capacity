@@ -3789,10 +3789,11 @@ fn amp_provider_subscription_line(line: &str) -> bool {
 
 /// Parses an explicit `Workspace <name>: <amount> remaining…` or
 /// `**Workspace <name>:** <amount> remaining…` line.
-/// For the plain form, evaluates each `: ` separator against the full balance
-/// grammar (amount, ` remaining`, and optional advice suffix) so colons or
-/// currency-like tokens inside the workspace name (such as `Budget: -$10 tier`)
-/// are preserved.
+/// For the plain form, evaluates each `: ` separator from left to right against
+/// the full balance grammar (amount, ` remaining`, and optional advice suffix)
+/// so colons or currency-like tokens inside the workspace name (such as
+/// `Budget: -$10 tier`) are preserved while later dollar amounts in trailing
+/// advice cannot replace the workspace balance.
 fn parse_amp_workspace_line(line: &str) -> Option<CapacityLimit> {
     let parse_candidate = |name: &str, value: &str| {
         let (remaining, suffix) = value.split_once(" remaining")?;
@@ -3806,7 +3807,7 @@ fn parse_amp_workspace_line(line: &str) -> Option<CapacityLimit> {
         return parse_candidate(name, value);
     }
     let rest = line.strip_prefix("Workspace ")?;
-    rest.rmatch_indices(": ")
+    rest.match_indices(": ")
         .find_map(|(index, _)| parse_candidate(&rest[..index], &rest[index + 2..]))
 }
 
@@ -5735,6 +5736,31 @@ mod tests {
                 r#"Workspace Team Subscription "Alpha""#
             );
             assert_eq!(usage.limits[0].remaining, Some(5.0));
+        }
+    }
+
+    #[test]
+    fn parses_amp_workspace_balance_before_trailing_dollar_amount() {
+        for line in [
+            "Workspace Team: $5.00 remaining - https://example.invalid/billing - previous balance: $20.00 remaining",
+            "**Workspace Team:** $5.00 remaining - https://example.invalid/billing - previous balance: $20.00 remaining",
+        ] {
+            let usage = parse_amp_usage_at(line, Utc::now()).unwrap();
+            assert!(usage.warning.is_none(), "unexpected warning for {line}");
+            assert_eq!(usage.limits.len(), 1, "expected 1 limit for {line}");
+            assert_eq!(usage.limits[0].name, "Workspace Team");
+            assert_eq!(usage.limits[0].remaining, Some(5.0));
+        }
+
+        for line in [
+            "Workspace Budget: -$10 tier: -$0.01 remaining - https://example.invalid/billing - previous balance: $20.00 remaining",
+            "**Workspace Budget: -$10 tier:** -$0.01 remaining - https://example.invalid/billing - previous balance: $20.00 remaining",
+        ] {
+            let usage = parse_amp_usage_at(line, Utc::now()).unwrap();
+            assert!(usage.warning.is_none(), "unexpected warning for {line}");
+            assert_eq!(usage.limits.len(), 1, "expected 1 limit for {line}");
+            assert_eq!(usage.limits[0].name, "Workspace Budget: -$10 tier");
+            assert_eq!(usage.limits[0].remaining, Some(-0.01));
         }
     }
 

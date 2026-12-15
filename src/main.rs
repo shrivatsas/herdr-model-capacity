@@ -4276,22 +4276,21 @@ fn sign_out_markers(path: &Path) -> Option<Vec<(PathBuf, DateTime<Utc>)>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
         Err(_) => return None,
     };
-    Some(
-        entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let nanos = name
-                    .to_str()?
-                    .strip_prefix(&prefix)?
-                    .split('-')
-                    .next()?
-                    .parse::<i64>()
-                    .ok()?;
-                Some((entry.path(), DateTime::from_timestamp_nanos(nanos)))
-            })
-            .collect(),
-    )
+    let mut markers = Vec::new();
+    for entry in entries {
+        // A listing that fails partway may have hidden the newest marker.
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let nanos = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|nanos| nanos.parse::<i64>().ok());
+        if let Some(nanos) = nanos {
+            markers.push((entry.path(), DateTime::from_timestamp_nanos(nanos)));
+        }
+    }
+    Some(markers)
 }
 
 /// Record that an account was found signed out. Every sign-out creates a marker

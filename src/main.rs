@@ -4251,22 +4251,78 @@ fn invalidate_cache(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Record when an account was found signed out. It is a file of its own, so a
-/// slower collection writing its cache entry cannot overwrite it.
+/// Prefix of the sign-out marker files that sit beside a cache entry.
+fn marker_prefix(path: &Path) -> String {
+    format!(
+        "{}.signed-out.",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("cache")
+    )
+}
+
+/// Every readable sign-out marker beside the cache entry, with its time.
+fn sign_out_markers(path: &Path) -> Vec<(PathBuf, DateTime<Utc>)> {
+    let prefix = marker_prefix(path);
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter_map(|entry| {
+            let at = serde_json::from_value(read_json(entry.path())?).ok()?;
+            Some((entry.path(), at))
+        })
+        .collect()
+}
+
+/// Record that an account was found signed out. Every sign-out creates a marker
+/// file of its own and never replaces another, so a delayed write cannot move
+/// the sign-out time backwards. Markers older than this one are dropped.
 fn mark_signed_out(path: &Path) -> io::Result<()> {
+    mark_signed_out_at(path, Utc::now())
+}
+
+fn mark_signed_out_at(path: &Path, at: DateTime<Utc>) -> io::Result<()> {
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension(format!("signed-out.{}", std::process::id()));
-    fs::write(&temporary, serde_json::to_vec(&Utc::now())?)?;
-    fs::rename(temporary, path.with_extension("signed-out"))
+    let marker = path.with_file_name(format!(
+        "{}{:020}-{}-{}",
+        marker_prefix(path),
+        at.timestamp_nanos_opt().unwrap_or(0),
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)?;
+    if let Err(error) = file.write_all(&serde_json::to_vec(&at)?) {
+        let _ = fs::remove_file(&marker);
+        return Err(error);
+    }
+    for (older, marked_at) in sign_out_markers(path) {
+        if marked_at < at {
+            let _ = fs::remove_file(older);
+        }
+    }
+    Ok(())
 }
 
 /// Whether a collection that started at `started` is older than the account's
 /// latest sign-out, so its quota must not be cached or reused.
 fn predates_sign_out(path: &Path, started: DateTime<Utc>) -> bool {
-    read_json(path.with_extension("signed-out"))
-        .and_then(|value| serde_json::from_value::<DateTime<Utc>>(value).ok())
+    sign_out_markers(path)
+        .into_iter()
+        .map(|(_, at)| at)
+        .max()
         .is_some_and(|signed_out_at| started <= signed_out_at)
 }
 
@@ -4325,18 +4381,24 @@ fn collect_account_with(
             account
         }
         Err(error) => {
-            // Either one keeps the old quota from being reused.
-            let uncleared = if error.is::<SignedOut>() {
-                let marked = mark_signed_out(path);
-                invalidate_cache(path).err().filter(|_| marked.is_err())
+            // An unrecorded sign-out lets an older quota reappear later.
+            let (marker_error, cache_error) = if error.is::<SignedOut>() {
+                (mark_signed_out(path).err(), invalidate_cache(path).err())
             } else {
-                None
+                (None, None)
             };
             // Read after collecting, so a sign-out seen meanwhile applies.
             let mut account = account_for_collection_error(spec, read(), error);
-            if let Some(cache_error) = uncleared {
-                account.warning = format!("failed to clear cached quota: {cache_error}");
-            }
+            account.warning = match (marker_error, cache_error) {
+                (Some(marker), Some(cache)) => format!(
+                    "sign-out could not be recorded ({marker}); an older quota may reappear; failed to clear cached quota: {cache}"
+                ),
+                (Some(marker), None) => format!(
+                    "sign-out could not be recorded ({marker}); an older quota may reappear"
+                ),
+                (None, Some(cache)) => format!("failed to clear cached quota: {cache}"),
+                (None, None) => account.warning,
+            };
             account
         }
     }
@@ -6568,8 +6630,12 @@ mod tests {
 
         collect_account_with(&spec, &cache_file, 180, false, succeed);
         chmod(&dir, 0o555);
+        // The marker cannot be created, though the file can be emptied: the
+        // card says the sign-out was not recorded.
         let forced = collect_account_with(&spec, &cache_file, 180, true, logged_out);
-        assert!(forced.warning.is_empty());
+        assert!(forced.warning.contains("sign-out could not be recorded"));
+        assert!(forced.warning.contains("older quota may reappear"));
+        assert!(!forced.warning.contains("failed to clear"));
         let reopened = collect_account_with(&spec, &cache_file, 180, false, logged_out);
         assert_eq!(reopened.limits[0].status, LimitStatus::SignedOut);
 
@@ -6579,8 +6645,10 @@ mod tests {
         chmod(&cache_file, 0o444);
         chmod(&dir, 0o555);
         let stuck = collect_account_with(&spec, &cache_file, 180, true, logged_out);
+        assert!(stuck.warning.contains("failed to clear cached quota"));
+        assert!(stuck.warning.contains("sign-out could not be recorded"));
         let rendered = render(&Config::default(), &[stuck], false, 120);
-        assert!(rendered.contains("failed to clear cached quota"));
+        assert!(rendered.contains("sign-out could not be recorded"));
 
         chmod(&dir, 0o755);
         let _ = fs::remove_dir_all(&dir);
@@ -6629,8 +6697,55 @@ mod tests {
         collect_account_with(&spec, &cache_file, 180, true, |_| quota());
         assert!(read_cached_from(&spec, &cache_file).is_some());
 
-        let _ = fs::remove_file(cache_file.with_extension("signed-out"));
+        for (marker, _) in sign_out_markers(&cache_file) {
+            let _ = fs::remove_file(marker);
+        }
         let _ = fs::remove_file(cache_file);
+    }
+
+    #[test]
+    fn delayed_older_sign_out_marker_does_not_hide_a_newer_one() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-delayed",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signed-out-delayed-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_file = dir.join("account.json");
+        let t1 = Utc::now() - Duration::seconds(30);
+        let t2 = t1 + Duration::seconds(10);
+        let t3 = t1 + Duration::seconds(20);
+
+        mark_signed_out_at(&cache_file, t3).unwrap();
+        // The sign-out at t1 is recorded only after the one at t3.
+        mark_signed_out_at(&cache_file, t1).unwrap();
+        assert!(predates_sign_out(&cache_file, t2));
+        assert!(predates_sign_out(&cache_file, t3));
+        assert!(!predates_sign_out(&cache_file, t3 + Duration::seconds(1)));
+
+        // A collection that started at t2 is neither written nor reused.
+        let stale = CapacityAccount {
+            fetched_at: t2,
+            collector_fingerprint: collector_fingerprint(&spec),
+            ..unavailable_account(&spec, String::new())
+        };
+        fs::write(&cache_file, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(read_cached_from(&spec, &cache_file).is_none());
+        let next = collect_account_with(&spec, &cache_file, 180, false, |_| {
+            Err(anyhow!("server unavailable"))
+        });
+        assert_eq!(next.limits[0].status, LimitStatus::Unavailable);
+
+        // A newer sign-out drops the older markers only.
+        mark_signed_out_at(&cache_file, t3 + Duration::seconds(5)).unwrap();
+        assert_eq!(sign_out_markers(&cache_file).len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

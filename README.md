@@ -460,8 +460,14 @@ client id), then persists the refreshed — and any rotated — token back to th
 same store. This is why the pane keeps reporting live usage between Claude
 Code sessions instead of going stale with `last refresh failed: Claude OAuth
 access token expired`. The refresh token itself may rotate on use; persisting
-it back is what keeps both Claude Code and the next herdr refresh working. While
-the access token is still current, an expired refresh token does not mark the
+it back is what keeps both Claude Code and the next herdr refresh working.
+
+With `allowKeychain` on, a current file token is used first. Otherwise the
+Keychain item is checked too, even if the file is unreadable or malformed, and a
+usable credential in either store is enough. The account is signed out only when
+neither store has one; an unreadable file is reported as an error instead.
+
+While the access token is still current, an expired refresh token does not mark the
 account signed out; once the access token has expired and no usable refresh
 token is present (missing, blank, or already expired), or the refresh endpoint
 rejects the grant with `invalid_grant`, the plugin removes any cached quota and

@@ -1,0 +1,16 @@
+Signed in as person@example.invalid
+**Individual credits:** $1.96 remaining (set up auto-reload to avoid running out) - https://ampcode.com/settings
+**Workspace example-team:** -$0.01 remaining - https://ampcode.com/workspaces/example-team
+**Claude Subscription "Claude Personal":** no usage seen since its limits last reset - https://ampcode.com/settings/model-routing
+**ChatGPT Subscription "ChatGPT":** usage temporarily unavailable - https://ampcode.com/settings/model-routing
+**All-time orbs started:** 43
+
+## How Usage Is Charged
+
+- Models served by Amp: the token list price.
+- Models served by your own provider connections: no Amp fee. The provider bills that inference directly.
+- Amp-hosted orbs: the standard orb price (https://ampcode.com/docs/orbs/sizes-and-costs).
+- Self-hosted orbs: free.
+- Everything else, such as web search: its list price.
+
+# Run `amp usage --details` for more detailed information.

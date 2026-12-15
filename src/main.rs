@@ -4261,29 +4261,43 @@ fn marker_prefix(path: &Path) -> String {
     )
 }
 
-/// Every readable sign-out marker beside the cache entry, with its time.
-fn sign_out_markers(path: &Path) -> Vec<(PathBuf, DateTime<Utc>)> {
+/// Every sign-out marker beside the cache entry, with its time. The time is
+/// part of the file name, so a marker whose content was never written still
+/// counts. Names that do not parse as markers are skipped. `None` only when the
+/// directory cannot be listed; a missing directory has no markers.
+fn sign_out_markers(path: &Path) -> Option<Vec<(PathBuf, DateTime<Utc>)>> {
     let prefix = marker_prefix(path);
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
     };
-    entries
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .filter_map(|entry| {
-            let at = serde_json::from_value(read_json(entry.path())?).ok()?;
-            Some((entry.path(), at))
-        })
-        .collect()
+    Some(
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let nanos = name
+                    .to_str()?
+                    .strip_prefix(&prefix)?
+                    .split('-')
+                    .next()?
+                    .parse::<i64>()
+                    .ok()?;
+                Some((entry.path(), DateTime::from_timestamp_nanos(nanos)))
+            })
+            .collect(),
+    )
 }
 
 /// Record that an account was found signed out. Every sign-out creates a marker
 /// file of its own and never replaces another, so a delayed write cannot move
-/// the sign-out time backwards. Markers older than this one are dropped.
+/// the sign-out time backwards. Markers older than this one are dropped. The time is the file name; the
+/// file stays empty.
 fn mark_signed_out(path: &Path) -> io::Result<()> {
     mark_signed_out_at(path, Utc::now())
 }
@@ -4300,15 +4314,11 @@ fn mark_signed_out_at(path: &Path, at: DateTime<Utc>) -> io::Result<()> {
         std::process::id(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut file = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&marker)?;
-    if let Err(error) = file.write_all(&serde_json::to_vec(&at)?) {
-        let _ = fs::remove_file(&marker);
-        return Err(error);
-    }
-    for (older, marked_at) in sign_out_markers(path) {
+    for (older, marked_at) in sign_out_markers(path).unwrap_or_default() {
         if marked_at < at {
             let _ = fs::remove_file(older);
         }
@@ -4317,9 +4327,13 @@ fn mark_signed_out_at(path: &Path, at: DateTime<Utc>) -> io::Result<()> {
 }
 
 /// Whether a collection that started at `started` is older than the account's
-/// latest sign-out, so its quota must not be cached or reused.
+/// latest sign-out, so its quota must not be cached or reused. Markers that
+/// cannot be read count as a sign-out the collection may predate.
 fn predates_sign_out(path: &Path, started: DateTime<Utc>) -> bool {
-    sign_out_markers(path)
+    let Some(markers) = sign_out_markers(path) else {
+        return true;
+    };
+    markers
         .into_iter()
         .map(|(_, at)| at)
         .max()
@@ -6697,7 +6711,7 @@ mod tests {
         collect_account_with(&spec, &cache_file, 180, true, |_| quota());
         assert!(read_cached_from(&spec, &cache_file).is_some());
 
-        for (marker, _) in sign_out_markers(&cache_file) {
+        for (marker, _) in sign_out_markers(&cache_file).unwrap_or_default() {
             let _ = fs::remove_file(marker);
         }
         let _ = fs::remove_file(cache_file);
@@ -6743,8 +6757,102 @@ mod tests {
 
         // A newer sign-out drops the older markers only.
         mark_signed_out_at(&cache_file, t3 + Duration::seconds(5)).unwrap();
-        assert_eq!(sign_out_markers(&cache_file).len(), 1);
+        assert_eq!(sign_out_markers(&cache_file).unwrap().len(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_sign_out_marker_counts_at_its_name_time() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-empty-marker",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signed-out-empty-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_file = dir.join("account.json");
+        let at = Utc::now() - Duration::seconds(30);
+        mark_signed_out_at(&cache_file, at).unwrap();
+        let markers = sign_out_markers(&cache_file).unwrap();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(fs::metadata(&markers[0].0).unwrap().len(), 0);
+        // A name that is not a marker is ignored.
+        fs::write(dir.join("account.json.signed-out.junk"), []).unwrap();
+        assert_eq!(sign_out_markers(&cache_file).unwrap().len(), 1);
+
+        assert!(predates_sign_out(&cache_file, at));
+        assert!(!predates_sign_out(&cache_file, at + Duration::seconds(1)));
+        collect_account_with(&spec, &cache_file, 180, true, |_| {
+            Ok(CollectedCapacity::limits(vec![quota_limit(
+                "5h",
+                Some(28.0),
+                None,
+            )]))
+        });
+        assert!(read_cached_from(&spec, &cache_file).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_sign_out_markers_reject_older_collections() {
+        use std::os::unix::fs::PermissionsExt;
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-unlistable",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signed-out-unlistable-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_file = dir.join("account.json");
+        // A missing directory means no sign-out.
+        assert!(!predates_sign_out(&cache_file, Utc::now()));
+
+        let older = CapacityAccount {
+            fetched_at: Utc::now() - Duration::seconds(10),
+            collector_fingerprint: collector_fingerprint(&spec),
+            ..unavailable_account(&spec, String::new())
+        };
+        mark_signed_out_at(&cache_file, Utc::now()).unwrap();
+        fs::write(&cache_file, serde_json::to_vec(&older).unwrap()).unwrap();
+        // Writable and searchable, but not listable.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(&dir).is_ok() {
+            // Running as a user that ignores directory modes (root).
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        assert!(sign_out_markers(&cache_file).is_none());
+        assert!(predates_sign_out(&cache_file, Utc::now()));
+        assert!(read_cached_from(&spec, &cache_file).is_none());
+        // Neither a fresh read nor the stale fallback reuses the older entry,
+        // and the collection is not written to the cache.
+        let before = fs::read(&cache_file).unwrap();
+        let fresh = collect_account_with(&spec, &cache_file, 180, false, |_| {
+            Err(anyhow!("server unavailable"))
+        });
+        assert_eq!(fresh.limits[0].status, LimitStatus::Unavailable);
+        collect_account_with(&spec, &cache_file, 180, true, |_| {
+            Ok(CollectedCapacity::limits(vec![quota_limit(
+                "5h",
+                Some(28.0),
+                None,
+            )]))
+        });
+        assert_eq!(fs::read(&cache_file).unwrap(), before);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 

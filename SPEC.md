@@ -445,8 +445,13 @@ gone: a confirmed missing credential, an expired Claude access token with no
 usable refresh token (or a refresh rejected with `invalid_grant`), or Codex
 reporting an explicit null account. It renders as one dimmed line in place, with
 a sign-in hint when space permits, clears any cached entry, and is never backed
-by a stale cached value. Lookup, network, and server failures stay unavailable
-or stale.
+by a stale cached value. The plugin records the sign-out time in a new marker file
+beside the cache entry (markers are never overwritten; the newest counts) and
+ignores any quota from a collection that started before it, without making
+concurrent refreshes wait on each other. If the marker cannot be created, the
+card carries a warning that the sign-out was not recorded and an older quota may
+reappear. Lookup, network, and server
+failures stay unavailable or stale.
 
 These are different states.
 
@@ -631,9 +636,17 @@ shows account-wide purchased credits minus usage. Secrets are referenced by
 environment-variable name and are never stored in plugin state or diagnostics.
 
 Claude and Codex subscription quota endpoints are currently undocumented. The
-plugin caches their normalized responses, lets each account fail independently,
-and falls back to Codex's structured local rate-limit snapshots. It deliberately
-does not refresh rotating OAuth tokens; run the owning CLI to refresh them.
+plugin caches their normalized responses and lets each account fail
+independently. For Claude, when an OAuth access token expires and a usable
+refresh token is available, the plugin refreshes it and persists any rotated
+token back to the same store; Codex's `codex app-server --stdio` owns Codex
+auth, storage, and refresh. When a Claude or Codex login is conclusively gone
+(confirmed missing credential, expired Claude access token with no usable
+refresh token or a refresh rejected with `invalid_grant`, or Codex reporting a
+null account), the plugin clears the cached entry and renders one dimmed
+"signed out" line with the recovery command (for a named Claude Keychain
+`secretRef`, signing in and updating that item). Lookup, network, and server
+errors keep cached values as stale (for up to 24 hours) or show `unavailable`.
 Anthropic/OpenAI ordinary API keys do not expose a reliable prepaid balance, so
 those lines are shown as `unknown` rather than presenting historical spend as
 available capacity.

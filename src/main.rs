@@ -438,21 +438,26 @@ fn read_claude_credentials_file(path: &Path) -> Result<Option<Value>> {
     extract_claude_oauth_entry(&root, &format!("Claude credential file {}", path.display()))
 }
 
-/// Resolve a Claude OAuth credential the same way Claude Code does.
+struct ClaudeCredentials {
+    /// Every credential worth trying, current access tokens first.
+    candidates: Vec<(Value, ClaudeCredentialStore)>,
+    /// An unreadable or malformed credential file or Keychain item. It may hold
+    /// a login, so it is reported instead of "signed out" when no candidate
+    /// works. The file's error wins.
+    store_error: Option<anyhow::Error>,
+}
+
+/// Resolve Claude OAuth credentials from the stores Claude Code uses.
 ///
 /// On macOS, when `CLAUDE_CONFIG_DIR` points somewhere other than the default
 /// `~/.claude`, Claude Code stores the OAuth payload in a *namespaced*
 /// Keychain item: `Claude Code-credentials-<sha256(abs_config_dir)[:8]>`. The
 /// default config dir keeps the un-suffixed `Claude Code-credentials` service.
 ///
-/// Returns `Ok(Some(..))` when a credential is found, `Ok(None)` only when no
-/// credential is present in any checked store, and `Err(..)` for lookup or
-/// parse failures (unreadable file, invalid JSON, locked Keychain) so faults
-/// are never mistaken for a logout.
-fn claude_credentials(
-    config_dir: &Path,
-    allow_keychain: bool,
-) -> Result<Option<(Value, ClaudeCredentialStore)>> {
+/// A current file token is used alone. Otherwise an opted-in Keychain is read
+/// too, even when the file is unreadable. A Keychain lookup failure is an error,
+/// while a malformed item still lets the file credential be tried.
+fn claude_credentials(config_dir: &Path, allow_keychain: bool) -> Result<ClaudeCredentials> {
     claude_credentials_with(
         config_dir,
         allow_keychain,
@@ -477,82 +482,53 @@ fn claude_credentials_with(
     allow_keychain: bool,
     is_macos: bool,
     lookup_keychain: impl FnOnce(&str) -> Result<Option<Vec<u8>>>,
-) -> Result<Option<(Value, ClaudeCredentialStore)>> {
+) -> Result<ClaudeCredentials> {
     let resolved = expand_home(config_dir);
     let file = resolved.join(".credentials.json");
-    let file_oauth = read_claude_credentials_file(&file)?;
-    if let Some(oauth) = file_oauth
+    let (file_oauth, mut store_error) = match read_claude_credentials_file(&file) {
+        Ok(oauth) => (oauth, None),
+        Err(error) => (None, Some(error)),
+    };
+    let file_is_current = file_oauth
         .as_ref()
-        .filter(|oauth| claude_oauth_access_token_is_current(oauth))
-        .cloned()
-    {
-        return Ok(Some((oauth, ClaudeCredentialStore::File(file))));
-    }
-    if !allow_keychain || !is_macos {
-        return Ok(file_oauth.map(|oauth| (oauth, ClaudeCredentialStore::File(file))));
-    }
-    let default_dir = home_dir().join(".claude");
-    let service = if resolved == default_dir {
-        "Claude Code-credentials".to_string()
-    } else {
-        let fingerprint = claude_config_dir_fingerprint(&resolved);
-        format!("Claude Code-credentials-{fingerprint}")
-    };
-    let keychain_oauth = match lookup_keychain(&service)? {
-        Some(bytes) => {
-            let root: Value = serde_json::from_slice(&bytes)
-                .with_context(|| format!("parse macOS Keychain item {service}"))?;
-            extract_claude_oauth_entry(&root, &format!("macOS Keychain item {service}"))?
-        }
-        None => None,
-    };
-    if let Some((oauth, from_keychain)) =
-        preferred_current_claude_oauth(file_oauth.clone(), keychain_oauth.clone())
-    {
-        return Ok(Some(if from_keychain {
-            (
-                oauth,
-                ClaudeCredentialStore::Keychain {
-                    service,
-                    account: None,
-                },
-            )
-        } else {
-            (oauth, ClaudeCredentialStore::File(file))
-        }));
-    }
-
-    // Neither access token is current. Prefer the file so its stored refresh
-    // token can be used by the refresh path, then fall back to Keychain.
-    Ok(file_oauth
+        .is_some_and(claude_oauth_access_token_is_current);
+    let mut candidates: Vec<_> = file_oauth
         .map(|oauth| (oauth, ClaudeCredentialStore::File(file)))
-        .or_else(|| {
-            keychain_oauth.map(|oauth| {
-                (
-                    oauth,
-                    ClaudeCredentialStore::Keychain {
+        .into_iter()
+        .collect();
+    if !file_is_current && allow_keychain && is_macos {
+        let default_dir = home_dir().join(".claude");
+        let service = if resolved == default_dir {
+            "Claude Code-credentials".to_string()
+        } else {
+            let fingerprint = claude_config_dir_fingerprint(&resolved);
+            format!("Claude Code-credentials-{fingerprint}")
+        };
+        if let Some(bytes) = lookup_keychain(&service)? {
+            let source = format!("macOS Keychain item {service}");
+            match serde_json::from_slice::<Value>(&bytes)
+                .with_context(|| format!("parse {source}"))
+                .and_then(|root| extract_claude_oauth_entry(&root, &source))
+            {
+                Ok(Some(oauth)) => {
+                    let store = ClaudeCredentialStore::Keychain {
                         service,
                         account: None,
-                    },
-                )
-            })
-        }))
-}
-
-/// A current Keychain token wins over an expired config-directory token. The
-/// boolean is true when the selected value came from Keychain.
-fn preferred_current_claude_oauth(
-    file_oauth: Option<Value>,
-    keychain_oauth: Option<Value>,
-) -> Option<(Value, bool)> {
-    file_oauth
-        .filter(claude_oauth_access_token_is_current)
-        .map(|oauth| (oauth, false))
-        .or_else(|| {
-            keychain_oauth
-                .filter(claude_oauth_access_token_is_current)
-                .map(|oauth| (oauth, true))
-        })
+                    };
+                    candidates.push((oauth, store));
+                }
+                Ok(None) => {}
+                Err(error) => store_error = store_error.or(Some(error)),
+            }
+        }
+        // Stable: the file stays ahead of the Keychain unless only the latter
+        // is current.
+        candidates.sort_by_key(|(oauth, _)| !claude_oauth_access_token_is_current(oauth));
+    }
+    Ok(ClaudeCredentials {
+        candidates,
+        store_error,
+    })
 }
 
 fn claude_oauth_access_token_is_current(oauth: &Value) -> bool {
@@ -1043,15 +1019,25 @@ fn collect_anthropic(spec: &AccountSpec) -> Result<Vec<CapacityLimit>> {
     }
     let dir = claude_config_dir(spec);
     let hint = claude_login_hint(&dir);
-    let (oauth, store) =
-        claude_credentials(&dir, spec.allow_keychain)?.ok_or_else(|| signed_out(&hint))?;
-    claude_usage_with_refresh(&oauth, &store, get_json, refresh_claude_oauth).map_err(|error| {
-        if error.is::<SignedOut>() {
-            signed_out(&hint)
-        } else {
-            error
+    let credentials = claude_credentials(&dir, spec.allow_keychain)?;
+    collect_claude_credentials(credentials, &hint, get_json, refresh_claude_oauth)
+}
+
+/// Try each credential in turn: a login is gone only when every store's
+/// credential is. Any other failure is reported as it is.
+fn collect_claude_credentials(
+    credentials: ClaudeCredentials,
+    hint: &str,
+    mut request: impl FnMut(&str, HeaderMap) -> Result<Value>,
+    mut refresh: impl FnMut(&Value) -> Result<Value>,
+) -> Result<Vec<CapacityLimit>> {
+    for (oauth, store) in &credentials.candidates {
+        match claude_usage_with_refresh(oauth, store, &mut request, &mut refresh) {
+            Err(error) if error.is::<SignedOut>() => {}
+            result => return result,
         }
-    })
+    }
+    Err(credentials.store_error.unwrap_or_else(|| signed_out(hint)))
 }
 
 /// A named Keychain credential may hold either a copy of a Claude Code OAuth
@@ -4302,7 +4288,9 @@ fn collector_fingerprint(spec: &AccountSpec) -> String {
 
 fn read_cached_from(spec: &AccountSpec, path: &Path) -> Option<CapacityAccount> {
     let account: CapacityAccount = serde_json::from_value(read_json(path)?).ok()?;
-    (account.collector_fingerprint == collector_fingerprint(spec)).then_some(account)
+    (account.collector_fingerprint == collector_fingerprint(spec)
+        && !predates_sign_out(path, account.fetched_at))
+    .then_some(account)
 }
 
 const MAX_STALE_CACHE_AGE: Duration = Duration::hours(24);
@@ -4323,6 +4311,103 @@ fn stale_age_label(fetched_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+/// Drop the cached quota of a signed-out account. A directory that refuses the
+/// unlink can still let the file be emptied in place.
+fn invalidate_cache(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => fs::write(path, []),
+        _ => Ok(()),
+    }
+}
+
+/// Prefix of the sign-out marker files that sit beside a cache entry.
+fn marker_prefix(path: &Path) -> String {
+    format!(
+        "{}.signed-out.",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("cache")
+    )
+}
+
+/// Every sign-out marker beside the cache entry, with its time. The time is
+/// part of the file name, so a marker whose content was never written still
+/// counts. Names that do not parse as markers are skipped. `None` only when the
+/// directory cannot be listed; a missing directory has no markers.
+fn sign_out_markers(path: &Path) -> Option<Vec<(PathBuf, DateTime<Utc>)>> {
+    let prefix = marker_prefix(path);
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut markers = Vec::new();
+    for entry in entries {
+        // A listing that fails partway may have hidden the newest marker.
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let nanos = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|nanos| nanos.parse::<i64>().ok());
+        if let Some(nanos) = nanos {
+            markers.push((entry.path(), DateTime::from_timestamp_nanos(nanos)));
+        }
+    }
+    Some(markers)
+}
+
+/// Record that an account was found signed out. Every sign-out creates a marker
+/// file of its own and never replaces another, so a delayed write cannot move
+/// the sign-out time backwards. Markers older than this one are dropped. The time is the file name; the
+/// file stays empty.
+fn mark_signed_out(path: &Path) -> io::Result<()> {
+    mark_signed_out_at(path, Utc::now())
+}
+
+fn mark_signed_out_at(path: &Path, at: DateTime<Utc>) -> io::Result<()> {
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let marker = path.with_file_name(format!(
+        "{}{:020}-{}-{}",
+        marker_prefix(path),
+        at.timestamp_nanos_opt().unwrap_or(0),
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)?;
+    for (older, marked_at) in sign_out_markers(path).unwrap_or_default() {
+        if marked_at < at {
+            let _ = fs::remove_file(older);
+        }
+    }
+    Ok(())
+}
+
+/// Whether a collection that started at `started` is older than the account's
+/// latest sign-out, so its quota must not be cached or reused. Markers that
+/// cannot be read count as a sign-out the collection may predate.
+fn predates_sign_out(path: &Path, started: DateTime<Utc>) -> bool {
+    let Some(markers) = sign_out_markers(path) else {
+        return true;
+    };
+    markers
+        .into_iter()
+        .map(|(_, at)| at)
+        .max()
+        .is_some_and(|signed_out_at| started <= signed_out_at)
+}
+
 fn collect_account(spec: &AccountSpec, refresh_seconds: i64, force: bool) -> CapacityAccount {
     let path = cache_path(spec);
     collect_account_with(spec, &path, refresh_seconds, force, collect_limits)
@@ -4335,20 +4420,22 @@ fn collect_account_with(
     force: bool,
     collect: impl FnOnce(&AccountSpec) -> Result<CollectedCapacity>,
 ) -> CapacityAccount {
-    let cached = read_cached_from(spec, path).map(|mut account| {
-        account.provider.clone_from(&spec.provider);
-        account.account_id.clone_from(&spec.account_id);
-        account.label.clone_from(&spec.label);
-        account.auth_type.clone_from(&spec.auth_type);
-        account
-    });
-    if !force
-        && cached.as_ref().is_some_and(|account| {
-            (Utc::now() - account.fetched_at).num_seconds() < refresh_seconds
+    let read = || {
+        read_cached_from(spec, path).map(|mut account| {
+            account.provider.clone_from(&spec.provider);
+            account.account_id.clone_from(&spec.account_id);
+            account.label.clone_from(&spec.label);
+            account.auth_type.clone_from(&spec.auth_type);
+            account
         })
-    {
-        return cached.unwrap();
+    };
+    let is_fresh = |account: &CapacityAccount| {
+        !force && (Utc::now() - account.fetched_at).num_seconds() < refresh_seconds
+    };
+    if let Some(fresh) = read().filter(is_fresh) {
+        return fresh;
     }
+    let started = Utc::now();
     match collect(spec) {
         Ok(collected) => {
             let account = CapacityAccount {
@@ -4359,25 +4446,42 @@ fn collect_account_with(
                 credential_label: collected.credential_label,
                 capacity_scope: collected.capacity_scope,
                 limits: collected.limits,
-                fetched_at: Utc::now(),
+                fetched_at: started,
                 error: String::new(),
                 warning: collected.warning,
                 collector_fingerprint: collector_fingerprint(spec),
             };
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let temporary = path.with_extension("json.tmp");
-            if fs::write(&temporary, serde_json::to_vec(&account).unwrap_or_default()).is_ok() {
-                let _ = fs::rename(temporary, path);
+            if !predates_sign_out(path, started) {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let temporary = path.with_extension("json.tmp");
+                if fs::write(&temporary, serde_json::to_vec(&account).unwrap_or_default()).is_ok() {
+                    let _ = fs::rename(temporary, path);
+                }
             }
             account
         }
         Err(error) => {
-            if error.is::<SignedOut>() {
-                let _ = fs::remove_file(path);
-            }
-            account_for_collection_error(spec, cached, error)
+            // An unrecorded sign-out lets an older quota reappear later.
+            let (marker_error, cache_error) = if error.is::<SignedOut>() {
+                (mark_signed_out(path).err(), invalidate_cache(path).err())
+            } else {
+                (None, None)
+            };
+            // Read after collecting, so a sign-out seen meanwhile applies.
+            let mut account = account_for_collection_error(spec, read(), error);
+            account.warning = match (marker_error, cache_error) {
+                (Some(marker), Some(cache)) => format!(
+                    "sign-out could not be recorded ({marker}); an older quota may reappear; failed to clear cached quota: {cache}"
+                ),
+                (Some(marker), None) => format!(
+                    "sign-out could not be recorded ({marker}); an older quota may reappear"
+                ),
+                (None, Some(cache)) => format!("failed to clear cached quota: {cache}"),
+                (None, None) => account.warning,
+            };
+            account
         }
     }
 }
@@ -5050,6 +5154,12 @@ fn render(config: &Config, accounts: &[CapacityAccount], compact: bool, width: u
         for account in group {
             if let Some(hint) = signed_out_hint(account) {
                 lines.push(render_signed_out_line(&account.label, hint, width));
+                if !compact && !account.warning.is_empty() {
+                    lines.push(format!(
+                        "  \x1b[33m{}\x1b[0m",
+                        truncate_text(&account.warning, width.saturating_sub(2))
+                    ));
+                }
                 lines.push(String::new());
                 continue;
             }
@@ -6386,11 +6496,30 @@ mod tests {
             "expiresAt": (Utc::now() + Duration::hours(1)).to_rfc3339()
         });
 
-        let (selected, from_keychain) =
-            preferred_current_claude_oauth(Some(expired_file), Some(fresh_keychain))
-                .expect("the current Keychain token should be selected");
-        assert!(from_keychain);
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-claude-current-keychain-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".credentials.json"),
+            json!({"claudeAiOauth": expired_file}).to_string(),
+        )
+        .unwrap();
+
+        let credentials = claude_credentials_with(&dir, true, true, |_| {
+            Ok(Some(
+                json!({"claudeAiOauth": fresh_keychain})
+                    .to_string()
+                    .into_bytes(),
+            ))
+        })
+        .unwrap();
+        let (selected, store) = &credentials.candidates[0];
+        assert!(matches!(store, ClaudeCredentialStore::Keychain { .. }));
         assert_eq!(selected["accessToken"], "fresh-keychain-token");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6578,14 +6707,16 @@ mod tests {
         assert!(
             claude_credentials_with(&missing_dir, false, false, |_| unreachable!())
                 .unwrap()
-                .is_none()
+                .candidates
+                .is_empty()
         );
 
         // Missing file + confirmed missing Keychain item -> conclusively None.
         assert!(
             claude_credentials_with(&missing_dir, true, true, |_| Ok(None))
                 .unwrap()
-                .is_none()
+                .candidates
+                .is_empty()
         );
 
         // Missing file + locked Keychain error -> lookup Err (not None).
@@ -6594,7 +6725,8 @@ mod tests {
                 "macOS Keychain lookup failed: interaction not allowed"
             ))
         })
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert!(locked.to_string().contains("Keychain lookup failed"));
 
         // Malformed .credentials.json -> parse Err (not None), and collect_anthropic
@@ -6602,7 +6734,12 @@ mod tests {
         let corrupt_dir = base.join("corrupt");
         fs::create_dir_all(&corrupt_dir).unwrap();
         fs::write(corrupt_dir.join(".credentials.json"), "{not-json").unwrap();
-        assert!(claude_credentials_with(&corrupt_dir, false, false, |_| unreachable!()).is_err());
+        assert!(
+            claude_credentials_with(&corrupt_dir, false, false, |_| unreachable!())
+                .unwrap()
+                .store_error
+                .is_some()
+        );
         let corrupt_spec: AccountSpec = serde_json::from_value(json!({
             "provider": "anthropic",
             "accountId": "corrupt",
@@ -6621,7 +6758,10 @@ mod tests {
         let unreadable_dir = base.join("unreadable");
         fs::create_dir_all(unreadable_dir.join(".credentials.json")).unwrap();
         assert!(
-            claude_credentials_with(&unreadable_dir, false, false, |_| unreachable!()).is_err()
+            claude_credentials_with(&unreadable_dir, false, false, |_| unreachable!())
+                .unwrap()
+                .store_error
+                .is_some()
         );
         let unreadable_spec: AccountSpec = serde_json::from_value(json!({
             "provider": "anthropic",
@@ -6652,9 +6792,8 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let (oauth, store) = claude_credentials_with(&expired_dir, true, true, |_| Ok(None))
-            .unwrap()
-            .expect("usable file credential must survive missing Keychain item");
+        let credentials = claude_credentials_with(&expired_dir, true, true, |_| Ok(None)).unwrap();
+        let (oauth, store) = &credentials.candidates[0];
         assert_eq!(oauth["refreshToken"], "usable-refresh");
         assert!(matches!(store, ClaudeCredentialStore::File(_)));
 
@@ -6677,6 +6816,338 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_tries_every_store_before_reporting_a_file_error_or_signed_out() {
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-claude-stores-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let oauth = |access: &str, refresh: &str, hours: i64| {
+            json!({"claudeAiOauth": {
+                "accessToken": access,
+                "refreshToken": refresh,
+                "expiresAt": (Utc::now() + Duration::hours(hours)).to_rfc3339()
+            }})
+            .to_string()
+        };
+        // Collects with the given file and Keychain contents. The grant
+        // "revoked" is rejected; any other grant yields a new access token.
+        let collect = |file: &str, keychain: Option<String>| {
+            fs::write(dir.join(".credentials.json"), file).unwrap();
+            let credentials =
+                claude_credentials_with(&dir, true, true, |_| Ok(keychain.map(String::into_bytes)))
+                    .unwrap();
+            let mut used = String::new();
+            let result = collect_claude_credentials(
+                credentials,
+                "claude /login",
+                |_, headers| {
+                    used = headers[AUTHORIZATION].to_str().unwrap().into();
+                    Ok(json!({"five_hour": {"utilization": 25.0}}))
+                },
+                |oauth| {
+                    if oauth["refreshToken"] == "revoked" {
+                        return Err(http_status_error(400, r#"{"error":"invalid_grant"}"#));
+                    }
+                    // Stop before persisting: this test never writes a store.
+                    Err(anyhow!("refreshed with {}", oauth["refreshToken"]))
+                },
+            );
+            (result, used)
+        };
+
+        // Unreadable file, current Keychain token.
+        let (result, used) = collect("{not-json", Some(oauth("kc", "", 1)));
+        assert!(result.is_ok());
+        assert_eq!(used, "Bearer kc");
+
+        // Expired file token with no grant, or a revoked one: the Keychain
+        // grant is tried.
+        for file_grant in ["", "revoked"] {
+            let (result, _) = collect(
+                &oauth("file", file_grant, -2),
+                Some(oauth("kc", "kc-grant", -1)),
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "refreshed with \"kc-grant\""
+            );
+        }
+
+        // Neither store is usable: signed out.
+        let (result, _) = collect(&oauth("file", "", -2), Some(oauth("kc", "revoked", -1)));
+        assert!(result.unwrap_err().is::<SignedOut>());
+
+        // A malformed Keychain item does not stop the file grant, and is
+        // reported only when the file cannot supply quota.
+        let (result, _) = collect(&oauth("file", "file-grant", -2), Some("{not-json".into()));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "refreshed with \"file-grant\""
+        );
+        let (result, _) = collect(&oauth("file", "revoked", -2), Some("{not-json".into()));
+        let error = result.unwrap_err();
+        assert!(!error.is::<SignedOut>());
+        assert!(error.to_string().contains("parse macOS Keychain item"));
+
+        // An unreadable file may hold the login, so it is not signed out.
+        for keychain in [None, Some(oauth("kc", "revoked", -1))] {
+            let (result, _) = collect("{not-json", keychain);
+            let error = result.unwrap_err();
+            assert!(!error.is::<SignedOut>());
+            assert!(error.to_string().contains("parse Claude credential file"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_out_cache_is_dropped_even_when_it_cannot_be_unlinked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root ignores the permissions this test relies on.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-readonly",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signed-out-readonly-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_file = dir.join("account.json");
+        let chmod = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let succeed = |_: &AccountSpec| {
+            Ok(CollectedCapacity::limits(vec![quota_limit(
+                "5h",
+                Some(28.0),
+                None,
+            )]))
+        };
+        let logged_out = |_: &AccountSpec| Err(signed_out("claude /login"));
+
+        collect_account_with(&spec, &cache_file, 180, false, succeed);
+        chmod(&dir, 0o555);
+        // The marker cannot be created, though the file can be emptied: the
+        // card says the sign-out was not recorded.
+        let forced = collect_account_with(&spec, &cache_file, 180, true, logged_out);
+        assert!(forced.warning.contains("sign-out could not be recorded"));
+        assert!(forced.warning.contains("older quota may reappear"));
+        assert!(!forced.warning.contains("failed to clear"));
+        let reopened = collect_account_with(&spec, &cache_file, 180, false, logged_out);
+        assert_eq!(reopened.limits[0].status, LimitStatus::SignedOut);
+
+        // Neither unlink nor truncate is possible: say so on the card.
+        chmod(&dir, 0o755);
+        collect_account_with(&spec, &cache_file, 180, true, succeed);
+        chmod(&cache_file, 0o444);
+        chmod(&dir, 0o555);
+        let stuck = collect_account_with(&spec, &cache_file, 180, true, logged_out);
+        assert!(stuck.warning.contains("failed to clear cached quota"));
+        assert!(stuck.warning.contains("sign-out could not be recorded"));
+        let rendered = render(&Config::default(), &[stuck], false, 120);
+        assert!(rendered.contains("sign-out could not be recorded"));
+
+        chmod(&dir, 0o755);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_out_marker_discards_older_successful_collection() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-race",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let cache_file = std::env::temp_dir().join(format!(
+            "herdr-signed-out-race-{}-{}.json",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let quota = || {
+            Ok(CollectedCapacity::limits(vec![quota_limit(
+                "5h",
+                Some(28.0),
+                None,
+            )]))
+        };
+
+        // A collection that is overtaken by a sign-out returns without waiting
+        // for it, and does not cache its result.
+        let older = collect_account_with(&spec, &cache_file, 180, true, |_| {
+            collect_account_with(&spec, &cache_file, 180, true, |_| {
+                Err(signed_out("claude /login"))
+            });
+            quota()
+        });
+        assert!(!cache_file.exists());
+
+        // One that had already passed that check and writes late is ignored,
+        // both as fresh quota and as a stale fallback.
+        fs::write(&cache_file, serde_json::to_vec(&older).unwrap()).unwrap();
+        let next = collect_account_with(&spec, &cache_file, 180, false, |_| {
+            Err(anyhow!("server unavailable"))
+        });
+        assert_eq!(next.limits[0].status, LimitStatus::Unavailable);
+
+        // Signing back in caches again.
+        collect_account_with(&spec, &cache_file, 180, true, |_| quota());
+        assert!(read_cached_from(&spec, &cache_file).is_some());
+
+        for (marker, _) in sign_out_markers(&cache_file).unwrap_or_default() {
+            let _ = fs::remove_file(marker);
+        }
+        let _ = fs::remove_file(cache_file);
+    }
+
+    #[test]
+    fn delayed_older_sign_out_marker_does_not_hide_a_newer_one() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-delayed",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signed-out-delayed-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_file = dir.join("account.json");
+        let t1 = Utc::now() - Duration::seconds(30);
+        let t2 = t1 + Duration::seconds(10);
+        let t3 = t1 + Duration::seconds(20);
+
+        mark_signed_out_at(&cache_file, t3).unwrap();
+        // The sign-out at t1 is recorded only after the one at t3.
+        mark_signed_out_at(&cache_file, t1).unwrap();
+        assert!(predates_sign_out(&cache_file, t2));
+        assert!(predates_sign_out(&cache_file, t3));
+        assert!(!predates_sign_out(&cache_file, t3 + Duration::seconds(1)));
+
+        // A collection that started at t2 is neither written nor reused.
+        let stale = CapacityAccount {
+            fetched_at: t2,
+            collector_fingerprint: collector_fingerprint(&spec),
+            ..unavailable_account(&spec, String::new())
+        };
+        fs::write(&cache_file, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(read_cached_from(&spec, &cache_file).is_none());
+        let next = collect_account_with(&spec, &cache_file, 180, false, |_| {
+            Err(anyhow!("server unavailable"))
+        });
+        assert_eq!(next.limits[0].status, LimitStatus::Unavailable);
+
+        // A newer sign-out drops the older markers only.
+        mark_signed_out_at(&cache_file, t3 + Duration::seconds(5)).unwrap();
+        assert_eq!(sign_out_markers(&cache_file).unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_sign_out_marker_counts_at_its_name_time() {
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-empty-marker",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signed-out-empty-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_file = dir.join("account.json");
+        let at = Utc::now() - Duration::seconds(30);
+        mark_signed_out_at(&cache_file, at).unwrap();
+        let markers = sign_out_markers(&cache_file).unwrap();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(fs::metadata(&markers[0].0).unwrap().len(), 0);
+        // A name that is not a marker is ignored.
+        fs::write(dir.join("account.json.signed-out.junk"), []).unwrap();
+        assert_eq!(sign_out_markers(&cache_file).unwrap().len(), 1);
+
+        assert!(predates_sign_out(&cache_file, at));
+        assert!(!predates_sign_out(&cache_file, at + Duration::seconds(1)));
+        collect_account_with(&spec, &cache_file, 180, true, |_| {
+            Ok(CollectedCapacity::limits(vec![quota_limit(
+                "5h",
+                Some(28.0),
+                None,
+            )]))
+        });
+        assert!(read_cached_from(&spec, &cache_file).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_sign_out_markers_reject_older_collections() {
+        use std::os::unix::fs::PermissionsExt;
+        let spec: AccountSpec = serde_json::from_value(json!({
+            "provider": "anthropic",
+            "accountId": "lapsed-unlistable",
+            "label": "Claude (lapsed)",
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "herdr-signed-out-unlistable-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cache_file = dir.join("account.json");
+        // A missing directory means no sign-out.
+        assert!(!predates_sign_out(&cache_file, Utc::now()));
+
+        let older = CapacityAccount {
+            fetched_at: Utc::now() - Duration::seconds(10),
+            collector_fingerprint: collector_fingerprint(&spec),
+            ..unavailable_account(&spec, String::new())
+        };
+        mark_signed_out_at(&cache_file, Utc::now()).unwrap();
+        fs::write(&cache_file, serde_json::to_vec(&older).unwrap()).unwrap();
+        // Writable and searchable, but not listable.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(&dir).is_ok() {
+            // Running as a user that ignores directory modes (root).
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        assert!(sign_out_markers(&cache_file).is_none());
+        assert!(predates_sign_out(&cache_file, Utc::now()));
+        assert!(read_cached_from(&spec, &cache_file).is_none());
+        // Neither a fresh read nor the stale fallback reuses the older entry,
+        // and the collection is not written to the cache.
+        let before = fs::read(&cache_file).unwrap();
+        let fresh = collect_account_with(&spec, &cache_file, 180, false, |_| {
+            Err(anyhow!("server unavailable"))
+        });
+        assert_eq!(fresh.limits[0].status, LimitStatus::Unavailable);
+        collect_account_with(&spec, &cache_file, 180, true, |_| {
+            Ok(CollectedCapacity::limits(vec![quota_limit(
+                "5h",
+                Some(28.0),
+                None,
+            )]))
+        });
+        assert_eq!(fs::read(&cache_file).unwrap(), before);
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

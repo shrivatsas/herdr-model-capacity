@@ -445,8 +445,10 @@ gone: a confirmed missing credential, an expired Claude access token with no
 usable refresh token (or a refresh rejected with `invalid_grant`), or Codex
 reporting an explicit null account. It renders as one dimmed line in place, with
 a sign-in hint when space permits, clears any cached entry, and is never backed
-by a stale cached value. Lookup, network, and server failures stay unavailable
-or stale.
+by a stale cached value. The plugin records the sign-out time beside the cache
+entry and ignores any quota from a collection that started before it, without
+making concurrent refreshes wait on each other. Lookup, network, and server
+failures stay unavailable or stale.
 
 These are different states.
 
